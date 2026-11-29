@@ -7,9 +7,9 @@ from pathlib import Path
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPOSITORY_ROOT / "scripts"
 
-BOOTSTRAP_SHA256 = "58a6946d3eb48733e8e2536ef0c5b9a91545c5fac5dd5a87114cc982b49c4ae5"
-CHECKER_SHA256 = "1eaa5b36136bf79669264fd53e04c694278c91558f4148d89542dec5d3e84e82"
-CHECKER_TEST_SHA256 = "f15430a1affbfba3bb96cd9a2fa5173f0eaf9849db1ed89fd2667c2436c9ac33"
+BOOTSTRAP_SHA256 = "3b9687a00459eb4ee84148eb76350e1e9ddcefe82b734337ee469194d427f57d"
+CHECKER_SHA256 = "e4d261ba7970e07f2e8c4c5f91bd8ed9d4b7762d5f21f15a0fed72fb92fe4437"
+CHECKER_TEST_SHA256 = "0af09dbe52df884a005cf1dc4fe334d626e4b36e9b184a18e5914d07c8ab6b22"
 
 
 def read_json(path):
@@ -36,7 +36,7 @@ class AislopScaffoldTest(unittest.TestCase):
     def test_pin_records_the_fixed_reference_and_hashes(self):
         pin = read_json(SCRIPTS_DIR / "aislop-check-pin.json")
         self.assertEqual(set(pin.keys()), {"ref", "files"})
-        self.assertEqual(pin["ref"], "aislop-check-v6")
+        self.assertEqual(pin["ref"], "aislop-check-v8")
         self.assertEqual(
             pin["files"],
             {
