@@ -35,7 +35,8 @@ CI (`.github/workflows/ci.yml`) runs the following. Run the same commands locall
 |---|---|
 | `lint` | `python3 tools/conformance/manifest.py verify`, the SHA-256 checks of the shared files listed above, `python3 tools/user-docs/check.py`, `make vet` (`go vet ./...`), `go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...` |
 | `test` | `make test` (`go test -race -v ./...`) |
-| `release-checks` | `python3 -m unittest discover -s .github -p 'test_*.py' -v`, `go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7` and `actionlint` |
+| `release-checks` | `pip install -r .github/requirements-release.txt`, `python3 -m unittest discover -s .github -p 'test_*.py' -v`, a check that `python3 .github/release-gate.py module-path` prints the same module path as `go mod edit -json` (with `GOTOOLCHAIN=local`), `go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7` and `actionlint` |
+| `release-model` | `bash .github/quint/run-quint.sh ci` with `@informalsystems/quint@0.32.0` (see [.github/quint/README.md](.github/quint/README.md)) |
 | `conformance` | `go test -count=1 -v ./internal/conformance/...` with the environment variable `CONFORMANCE_REPORT` set to the path of the report file (the test is skipped when it is not set). It runs the Memory, DynamoDB, SQLite, Spanner and Bigtable storages; `internal/conformance/required.json` lists the cases each storage must pass, and a listed case that is not executed fails the job |
 
 Other commands from the `Makefile`:
@@ -50,7 +51,18 @@ Other commands from the `Makefile`:
 
 ## Changes and releases
 
-- Open pull requests against `main`. The `CI Success` job requires `lint`, `test`, `release-checks`, and `conformance` to succeed.
-- Releases are started manually with the `Release` workflow (`.github/workflows/release.yml`, `workflow_dispatch`). Its inputs are `level` (`auto`, `patch`, `minor`, or `major`) and `version`. The workflow updates the `version` file and creates the tag and the GitHub Release, so do not edit `version` by hand.
+- Open pull requests against `main`. The `CI Success` job requires `lint`, `test`, `release-checks`, `release-model`, `conformance`, and `aislop` to succeed.
+- `main` is protected, so a release goes through a version pull request. Start it with the `Release` workflow (`.github/workflows/release.yml`, `workflow_dispatch` on `main`). Its inputs are `level` (`auto`, `patch`, `minor`, or `major`), `version` (an exact `X.Y.Z`; when set, `level` is ignored), and `rehearsal` (opens a draft pull request titled "rehearsal, do not merge"). Do not edit `version` by hand.
+  1. The `version-pr` job checks the next version (greater than `version`, than the greatest release tag, and than the greatest version the Go module proxy lists; its major matches the module path in `go.mod`) and opens a pull request from `release/vX.Y.Z` that changes only `version`.
+  2. Merge that pull request (squash) when the release should go out. To cancel, close it and delete the branch.
+  3. The `tag` job checks the merged commit against the release gate (`.github/release-gate.py`) and pushes the tag `vX.Y.Z`. **Pushing the tag publishes the module**: the Go module proxy serves any tag of this repository.
+  4. The `confirm` job waits until the proxy serves the version from the tagged commit (`.info`, `Origin.Hash`) and lists it (`@v/list`): 8 attempts, 5 minutes apart, 40 minutes in all.
+  5. The `github-release` job creates the GitHub Release only after `confirm` succeeds, and marks the greatest release as latest.
+- **Do not create, move, or delete `v*` tags by hand.** A tag pushed by hand is published without the release gate, and a deleted tag cannot be pushed again for the same version once the proxy has seen it.
+- If `confirm` times out (the proxy was slow), re-run it with **Re-run failed jobs** on the workflow run. The `tag` job has succeeded, so it is not run again and the tag is not pushed twice; `confirm` and `github-release` run. Re-running all jobs is also safe: the gate sees that the tag already points at the commit and goes on to `confirm`. If the `tag` job failed after it pushed the tag, re-run it the same way.
+- If `confirm` fails because the proxy serves the version without `Origin.Hash` or from another commit, stop and check the proxy (`https://proxy.golang.org/<module>/@v/vX.Y.Z.info`) by hand. Do not create the GitHub Release.
+- GitHub keeps re-runs for 30 days. After that, check `https://proxy.golang.org/<module>/@v/vX.Y.Z.info` (its `Origin.Hash` is the tagged commit) and `@v/list` by hand, then create the release with `gh release create vX.Y.Z --verify-tag`. A workflow for this is tracked in [#502](https://github.com/j5ik2o/event-store-adapter-go/issues/502).
+- To stop releasing, merge a pull request that sets `PUSH_RELEASE_TAG: 'false'` in `release.yml`. While it is `'false'`, the `tag` job writes the tag it would push to the job summary and pushes nothing.
+- A new major version changes the module path. First merge a pull request that changes `go.mod` (for example to `/v6`) and every import, without changing `version`; then run the `Release` workflow with `level=major` or `version=6.0.0`.
 - With `level=auto`, the bump is decided from Conventional Commits subjects: `feat` and `revert` give a minor bump, `!` after the type or a `BREAKING CHANGE:` or `BREAKING-CHANGE:` footer gives a major bump, and anything else gives a patch bump (`.github/semver-level.py`).
 - Renovate opens dependency updates with the prefix `chore(deps):`. Minor, patch, pin, and digest updates are merged automatically (`renovate.json`).

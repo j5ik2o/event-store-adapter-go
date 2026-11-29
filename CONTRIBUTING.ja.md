@@ -35,7 +35,8 @@ CI（`.github/workflows/ci.yml`）は次を実行します。変更提案を出�
 |---|---|
 | `lint` | `python3 tools/conformance/manifest.py verify`、上に挙げた共通ファイルの SHA-256 の照合、`python3 tools/user-docs/check.py`、`make vet`（`go vet ./...`）、`go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...` |
 | `test` | `make test`（`go test -race -v ./...`） |
-| `release-checks` | `python3 -m unittest discover -s .github -p 'test_*.py' -v`、`go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7` と `actionlint` |
+| `release-checks` | `pip install -r .github/requirements-release.txt`、`python3 -m unittest discover -s .github -p 'test_*.py' -v`、`python3 .github/release-gate.py module-path` が `go mod edit -json`（`GOTOOLCHAIN=local`）と同じモジュールの道筋を出すことの照合、`go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7` と `actionlint` |
+| `release-model` | `@informalsystems/quint@0.32.0` で `bash .github/quint/run-quint.sh ci`（[.github/quint/README.md](.github/quint/README.md)） |
 | `conformance` | 環境変数 `CONFORMANCE_REPORT` に報告ファイルのパスを設定して `go test -count=1 -v ./internal/conformance/...`（未設定のときは試験が飛ばされます）。Memory、DynamoDB、SQLite、Spanner、Bigtable の保存先を実行し、`internal/conformance/required.json` が各保存先で成功すべきケースを挙げます。挙げたケースが実行されなければ、ジョブは失敗します |
 
 `Makefile` のその他のコマンド:
@@ -50,7 +51,18 @@ CI（`.github/workflows/ci.yml`）は次を実行します。変更提案を出�
 
 ## 変更とリリース
 
-- 変更提案は `main` に向けて出します。`CI Success` ジョブは、`lint`、`test`、`release-checks`、`conformance` のすべての成功を要求します。
-- リリースは `Release` ワークフロー（`.github/workflows/release.yml`、`workflow_dispatch`）を手動で起動して行います。入力は `level`（`auto`、`patch`、`minor`、`major`）と `version` です。このワークフローが `version` ファイルを更新し、タグと GitHub Release を作るので、`version` を手で編集しないでください。
+- 変更提案は `main` に向けて出します。`CI Success` ジョブは、`lint`、`test`、`release-checks`、`release-model`、`conformance`、`aislop` のすべての成功を要求します。
+- `main` は保護されているので、リリースは版上げの変更提案を通して行います。`Release` ワークフロー（`.github/workflows/release.yml`、`main` での `workflow_dispatch`）で始めます。入力は `level`（`auto`、`patch`、`minor`、`major`）、`version`（ちょうどの `X.Y.Z`。指定すると `level` は使いません）、`rehearsal`（題に「rehearsal, do not merge」と付けた下書きの変更提案を開きます）です。`version` を手で編集しないでください。
+  1. `version-pr` ジョブが次の版を確かめ（`version`、最大の正式版のタグ、Go のモジュールのプロキシの一覧の最大の版より大きく、major が `go.mod` のモジュールの道筋と合う）、`version` だけを変える変更提案を `release/vX.Y.Z` から開きます。
+  2. リリースしてよいときに、その変更提案を（squash で）マージします。やめるときは、閉じて枝を消します。
+  3. `tag` ジョブが、マージしたコミットをリリースの関門（`.github/release-gate.py`）にかけ、タグ `vX.Y.Z` を push します。**タグの push が公開です**。Go のモジュールのプロキシは、このリポジトリのどのタグも配ります。
+  4. `confirm` ジョブが、プロキシがその版をタグのコミットから配り（`.info` の `Origin.Hash`）、一覧（`@v/list`）に出すまで待ちます。5 分おきに 8 回、全体で 40 分です。
+  5. `github-release` ジョブは、`confirm` が通ったあとにだけ GitHub Release を作り、最大の版のリリースを latest にします。
+- **`v*` のタグを手で作らない、動かさない、消さないでください。** 手で push したタグは、関門を通らずに公開されます。消したタグは、プロキシが一度見た版なら、同じ版で打ち直せません。
+- `confirm` が時間切れで失敗したら（プロキシが遅かったら）、その実行の **Re-run failed jobs** で流し直します。`tag` ジョブは成功しているので再実行されず、タグを二度 push しません。`confirm` と `github-release` が動きます。全部のジョブの再実行でも安全です。関門は、タグがすでにそのコミットを指していることを見て、`confirm` に進みます。`tag` ジョブがタグの push のあとで失敗したときも、同じように再実行します。
+- プロキシが `Origin.Hash` の無い版、または別のコミットの版を配って `confirm` が失敗したら、止めて、プロキシ（`https://proxy.golang.org/<module>/@v/vX.Y.Z.info`）を手で確かめてください。GitHub Release は作らないでください。
+- GitHub の再実行は 30 日までです。過ぎたら、`https://proxy.golang.org/<module>/@v/vX.Y.Z.info`（`Origin.Hash` がタグのコミット）と `@v/list` を手で確かめてから、`gh release create vX.Y.Z --verify-tag` でリリースを作ります。これをワークフローにする件は [#502](https://github.com/j5ik2o/event-store-adapter-go/issues/502) で扱います。
+- リリースを止めるときは、`release.yml` の `PUSH_RELEASE_TAG` を `'false'` にする変更提案をマージします。`'false'` の間、`tag` ジョブは打つはずのタグを job summary に書き、何も push しません。
+- 新しい major はモジュールの道筋を変えます。先に `go.mod`（たとえば `/v6`）とすべての import を変える変更提案を、`version` を変えずにマージし、そのあとで `Release` ワークフローを `level=major` か `version=6.0.0` で起動します。
 - `level=auto` のときは、Conventional Commits の件名から上げ幅を決めます。`feat` と `revert` は minor、型の後ろの `!` または `BREAKING CHANGE:` または `BREAKING-CHANGE:` のフッターは major、それ以外は patch です（`.github/semver-level.py`）。
 - Renovate は、接頭辞 `chore(deps):` で依存の更新を出します。minor、patch、pin、digest の更新は自動でマージされます（`renovate.json`）。

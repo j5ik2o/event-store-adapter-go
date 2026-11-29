@@ -41,17 +41,36 @@ jobs:
       - run: make test
   release-checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.15"
-      - name: Test semver detection
+      - run: pip install -r .github/requirements-release.txt
+      - name: Test the release scripts
         run: python3 -m unittest discover -s .github -p 'test_*.py' -v
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27'
+      # 関門（release-gate.py module-path）が go.mod から読む道筋が、Go の読む道筋と同じこと（設計 R7 v2 §2.2 の 6、
+      # 再レビュー N1）。setup-go の後で、ツールチェーンを取りに行かせない（GOTOOLCHAIN=local）。go が無ければ失敗する
+      - name: Check that the release gate reads go.mod as Go does
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          set -o pipefail
+          if ! command -v go > /dev/null; then
+            echo "::error::go is not installed; the module path of the release gate cannot be checked"
+            exit 1
+          fi
+          GO_PATH=$(go mod edit -json | python3 -c 'import json, sys; print(json.load(sys.stdin)["Module"]["Path"])')
+          GATE_PATH=$(python3 .github/release-gate.py module-path)
+          echo "go: ${GO_PATH}, release gate: ${GATE_PATH}"
+          if [[ -z "$GO_PATH" || "$GO_PATH" != "$GATE_PATH" ]]; then
+            echo "::error::the release gate reads the module path ${GATE_PATH} from go.mod, but Go reads ${GO_PATH}"
+            exit 1
+          fi
       - name: Check workflows
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
@@ -94,11 +113,29 @@ jobs:
         run: npm run check:aislop
       - name: Test the aislop checker
         run: npm run test:aislop
+  release-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      # quint は評価器を認証なしの GitHub の API で取り寄せ、ランナーの共有の上限で落ちうる。認証つきで先に置く
+      - name: Fetch the Quint evaluator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/quint/fetch-evaluator.sh "${RUNNER_TEMP}/quint-home"
+      - name: Check the Quint model of the release path
+        env:
+          QUINT: npx --yes @informalsystems/quint@0.32.0
+          QUINT_HOME: ${{ runner.temp }}/quint-home
+        run: bash .github/quint/run-quint.sh ci
   ci-success:
     name: CI Success
     runs-on: ubuntu-latest
     timeout-minutes: 1
-    needs: [lint, test, release-checks, conformance, aislop]
+    needs: [lint, test, release-checks, release-model, conformance, aislop]
     if: always()
     steps:
       - name: Check CI results
@@ -106,10 +143,11 @@ jobs:
           LINT_RESULT: ${{ needs.lint.result }}
           TEST_RESULT: ${{ needs.test.result }}
           RELEASE_CHECKS_RESULT: ${{ needs.release-checks.result }}
+          RELEASE_MODEL_RESULT: ${{ needs.release-model.result }}
           CONFORMANCE_RESULT: ${{ needs.conformance.result }}
           AISLOP_RESULT: ${{ needs.aislop.result }}
         run: |
-          if [[ "$LINT_RESULT" != "success" || "$TEST_RESULT" != "success" || "$RELEASE_CHECKS_RESULT" != "success" || "$CONFORMANCE_RESULT" != "success" || "$AISLOP_RESULT" != "success" ]]; then
-            echo "CI did not succeed: lint=$LINT_RESULT, test=$TEST_RESULT, release-checks=$RELEASE_CHECKS_RESULT, conformance=$CONFORMANCE_RESULT, aislop=$AISLOP_RESULT"
+          if [[ "$LINT_RESULT" != "success" || "$TEST_RESULT" != "success" || "$RELEASE_CHECKS_RESULT" != "success" || "$RELEASE_MODEL_RESULT" != "success" || "$CONFORMANCE_RESULT" != "success" || "$AISLOP_RESULT" != "success" ]]; then
+            echo "CI did not succeed: lint=$LINT_RESULT, test=$TEST_RESULT, release-checks=$RELEASE_CHECKS_RESULT, release-model=$RELEASE_MODEL_RESULT, conformance=$CONFORMANCE_RESULT, aislop=$AISLOP_RESULT"
             exit 1
           fi

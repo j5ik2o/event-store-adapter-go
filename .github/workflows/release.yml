@@ -1,10 +1,25 @@
 name: Release
+# 版上げは main へ直接 push しない（main は保護されている。GH006）。設計 R7 v2。
+#   version-pr     : workflow_dispatch。枝 release/vX.Y.Z に version の1行だけのコミットを作り、PR を開く。
+#   tag            : その PR を squash でマージした main への push（paths: version）。関門を通ったときだけタグを打つ。
+#                    go ではタグの push が公開になる（proxy.golang.org がタグを拾う）。公開のジョブは無い。
+#   confirm        : タグの後、プロキシが版を出す（.info の Origin.Hash が打ったコミット）までと、@v/list に出るまで待つ。
+#   github-release : confirm が通った版にだけ GitHub のリリースを作る。
+# タグは GITHUB_TOKEN で push する。GITHUB_TOKEN のタグはほかのワークフローを起こさないが、go にはタグで起きる
+# ワークフローが無い（confirm と github-release は同じ実行の後続のジョブ）。形のテスト（.github/test_release_workflow_shape.py）
+# が、どのワークフローも push.tags・create・release で起きないことを確かめる。
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - version
   workflow_dispatch:
     inputs:
       level:
         description: Version bump level
         type: choice
+        required: true
         default: auto
         options:
           - auto
@@ -12,109 +27,402 @@ on:
           - minor
           - major
       version:
-        description: Release version X.Y.Z (empty uses level)
+        description: Exact next version (X.Y.Z); when set, level is ignored
         type: string
         required: false
-        default: ""
+        default: ''
+      rehearsal:
+        description: 'Open a draft pull request titled "rehearsal, do not merge" (close it without merging)'
+        type: boolean
+        required: true
+        default: false
+permissions: {}
+# タグのジョブがタグを push するかどうか。公開を止めるときは 'false' にする PR をマージする。
+# 'false' の間、タグのジョブは打つはずのタグを job summary に書いて終わり、confirm と github-release は動かない。
+env:
+  PUSH_RELEASE_TAG: 'true'
 jobs:
-  bump-version:
+  version-pr:
+    name: Open the version pull request
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          persist-credentials: true
-          token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
-      - uses: actions/setup-python@v7
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15"
-      - run: pip install semver
-      - id: defines
+          python-version: '3.15'
+      - run: pip install semver==3.1.2
+      - name: Refuse a non-major bump while the version is a pre-release
+        id: prerelease
+        if: inputs.version == ''
+        env:
+          REQUESTED_LEVEL: ${{ inputs.level }}
         run: |
-          LATEST_TAG=$(git describe --abbrev=0 --tags)
-          echo "LATEST_TAG=$LATEST_TAG"
-          echo "prev_tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+          CURRENT_VERSION=$(python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py read-version)
+          echo "CURRENT_VERSION=$CURRENT_VERSION"
+          if [[ "$CURRENT_VERSION" == *-* && "$REQUESTED_LEVEL" != "major" ]]; then
+            echo "::error::version has the pre-release version $CURRENT_VERSION; only level=major may bump it (requested: $REQUESTED_LEVEL)"
+            exit 1
+          fi
+          if [[ "$CURRENT_VERSION" == *-* ]]; then
+            echo "base=v${CURRENT_VERSION}" >> "$GITHUB_OUTPUT"
+          fi
       - name: Validate the requested version
         id: requested_version
         if: inputs.version != ''
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          VERSION=$(git tag --list 'v*' | sort -V | python3 "${GITHUB_WORKSPACE}"/.github/release-version.py "$REQUESTED_VERSION")
+          set -o pipefail
+          VERSION=$(git tag -l 'v*' | sort -V | python3 "${GITHUB_WORKSPACE}"/.github/validate-version.py "$REQUESTED_VERSION")
           echo "VERSION=$VERSION"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+      - id: defines
+        run: |
+          set -o pipefail
+          LATEST_TAG=$(git tag -l 'v*' | python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py latest-tag)
+          if [[ -z "$LATEST_TAG" ]]; then
+            echo "::error::no release tag vX.Y.Z exists"
+            exit 1
+          fi
+          echo "LATEST_TAG=$LATEST_TAG"
+          echo "prev_tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
       - name: Calculate changes from the latest tag to HEAD
         id: changes
+        env:
+          PREV_TAG: ${{ steps.defines.outputs.prev_tag }}
         run: |
-          COUNT=$(git log ${{ steps.defines.outputs.prev_tag }}..HEAD --pretty=format:"%s" \
-            --no-merges -P --grep='^(BREAKING CHANGE|BREAKING-CHANGE|build|ci|feat|fix|docs|style|refactor|perf|test|revert|chore)(\(.*\))?!?:' | awk 'END{print NR}')
+          set -o pipefail
+          LOG=$(git log "${PREV_TAG}..HEAD" --pretty=format:"%s" \
+            --no-merges -P --grep='^(BREAKING CHANGE|BREAKING-CHANGE|build|ci|feat|fix|docs|style|refactor|perf|test|revert|chore)(\(.*\))?!?:')
+          COUNT=$(printf '%s' "$LOG" | awk 'END{print NR}')
           echo "COUNT=$COUNT"
           echo "count=$COUNT" >> "$GITHUB_OUTPUT"
       - name: Calculate semver level
         id: semver_level
+        if: inputs.version == '' && (steps.changes.outputs.count > 0 || inputs.level != 'auto')
         env:
           REQUESTED_LEVEL: ${{ inputs.level }}
+          PREV_TAG: ${{ steps.defines.outputs.prev_tag }}
         run: |
-          if [[ "$REQUESTED_LEVEL" == "auto" ]]; then
-            SEMVER_LEVEL=$(git log ${{ steps.defines.outputs.prev_tag }}..HEAD --pretty=format:"%s%x1f%b%x1e" \
-              --no-merges -P --grep='^(BREAKING CHANGE|BREAKING-CHANGE|build|ci|feat|fix|docs|style|refactor|perf|test|revert|chore)(\(.*\))?!?:' \
-              | python3 "${GITHUB_WORKSPACE}"/.github/semver-level.py)
-          else
-            SEMVER_LEVEL="$REQUESTED_LEVEL"
+          set -o pipefail
+          if [[ "$REQUESTED_LEVEL" != "auto" ]]; then
+            echo "value=$REQUESTED_LEVEL" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          LOG=$(git log "${PREV_TAG}..HEAD" --pretty=format:"%s%x1f%b%x1e" \
+            --no-merges -P --grep='^(BREAKING CHANGE|BREAKING-CHANGE|build|ci|feat|fix|docs|style|refactor|perf|test|revert|chore)(\(.*\))?!?:')
+          SEMVER_LEVEL=$(printf '%s' "$LOG" | python3 "${GITHUB_WORKSPACE}"/.github/semver-level.py)
           echo "SEMVER_LEVEL=$SEMVER_LEVEL"
-          echo "semver_level=$SEMVER_LEVEL" >> "$GITHUB_OUTPUT"
-        if: inputs.version == '' && (steps.changes.outputs.count > 0 || inputs.level != 'auto')
+          echo "value=$SEMVER_LEVEL" >> "$GITHUB_OUTPUT"
       - name: Get the next version
         id: versions
+        if: inputs.version != '' || steps.semver_level.outputs.value != ''
         env:
-          REQUESTED_VERSION: ${{ steps.requested_version.outputs.version }}
+          REQUESTED_VERSION: ${{ steps.requested_version.outputs.value }}
+          PREV_TAG: ${{ steps.defines.outputs.prev_tag }}
+          PRERELEASE_BASE: ${{ steps.prerelease.outputs.base }}
+          SEMVER_LEVEL: ${{ steps.semver_level.outputs.value }}
         run: |
+          set -o pipefail
           if [[ -n "$REQUESTED_VERSION" ]]; then
             NEXT_VERSION="$REQUESTED_VERSION"
           else
-            NEXT_VERSION=$(echo ${{ steps.defines.outputs.prev_tag }} | python3 "${GITHUB_WORKSPACE}"/.github/next-semver.py ${{ steps.semver_level.outputs.semver_level }})
+            NEXT_VERSION=$(echo "${PRERELEASE_BASE:-$PREV_TAG}" | python3 "${GITHUB_WORKSPACE}"/.github/next-semver.py "$SEMVER_LEVEL")
           fi
+          # 今の version より大きく、最大の正式版のタグとプロキシの一覧の最大より大きく（タグを消しても下げない）、
+          # major が go.mod のモジュールの道筋と合うこと。プロキシは、go.mod の道筋の @v/list だけを読む
+          GATE="${RUNNER_TEMP}/check-next"
+          mkdir -p "$GATE"
+          git ls-remote --tags origin > "${GATE}/remote-tags"
+          MODULE=$(python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py module-path)
+          python3 "${GITHUB_WORKSPACE}"/.github/go-proxy.py list --module "$MODULE" \
+            --remote-tags "${GATE}/remote-tags" --out "${GATE}/proxy-list"
+          python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py check-next "$NEXT_VERSION" \
+            --remote-tags "${GATE}/remote-tags" --proxy-list "${GATE}/proxy-list"
           echo "NEXT_VERSION=$NEXT_VERSION"
-          echo "next_version=$NEXT_VERSION" >> "$GITHUB_OUTPUT"
-          echo "next_tag=v$NEXT_VERSION" >> "$GITHUB_OUTPUT"
-        if: inputs.version != '' || steps.changes.outputs.count > 0 || inputs.level != 'auto'
-      - name: set the next version
-        if: inputs.version != '' || steps.changes.outputs.count > 0 || inputs.level != 'auto'
+          {
+            echo "next_version=$NEXT_VERSION"
+            echo "next_tag=v$NEXT_VERSION"
+            echo "module=$MODULE"
+          } >> "$GITHUB_OUTPUT"
+      - name: Report that nothing is released
+        if: steps.versions.outputs.next_version == ''
         run: |
-          echo ${{ steps.versions.outputs.next_version }} > version
-      - name: git commit & push
-        id: git_commit_push
+          echo "::notice::no commit since the latest tag matches the Conventional Commits types and level is auto; nothing to release (set level or version to bump anyway)"
+      - name: Check that the version branch is free
+        id: version_branch
+        if: steps.versions.outputs.next_version != ''
+        env:
+          NEXT_TAG: ${{ steps.versions.outputs.next_tag }}
         run: |
+          BRANCH="release/${NEXT_TAG}"
+          if git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" > /dev/null; then
+            echo "::error::branch ${BRANCH} already exists; merge or close its pull request and delete the branch first"
+            exit 1
+          fi
+          echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
+      - name: Write the pull request body
+        id: pr_body
+        if: steps.versions.outputs.next_version != ''
+        env:
+          PREV_TAG: ${{ steps.defines.outputs.prev_tag }}
+          NEXT_VERSION: ${{ steps.versions.outputs.next_version }}
+          NEXT_TAG: ${{ steps.versions.outputs.next_tag }}
+          MODULE: ${{ steps.versions.outputs.module }}
+          REHEARSAL: ${{ inputs.rehearsal }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -o pipefail
+          BODY="${RUNNER_TEMP}/version-pr-body.md"
+          LOG=$(git log "${PREV_TAG}..HEAD" --no-merges --format='%H%x1f%s%x1f%b%x1e')
+          {
+            if [[ "$REHEARSAL" == true ]]; then
+              echo "**Rehearsal. Do not merge.** Check this pull request, then close it without merging and delete the branch \`release/${NEXT_TAG}\`."
+              echo
+            fi
+            echo "Bump \`version\` to \`${NEXT_VERSION}\`. This pull request changes nothing else."
+            echo
+            echo "Merging it into \`main\` publishes \`${MODULE}@${NEXT_TAG}\`: the Release workflow checks the merged commit against the release gate and pushes the tag \`${NEXT_TAG}\`, which the Go module proxy serves. It then waits until the proxy serves and lists the version, and creates the GitHub release."
+            echo "Merge it only when the release should go out. To cancel, close this pull request and delete the branch."
+            echo
+            echo "## Release notes preview"
+            echo
+            echo "Changes since [\`${PREV_TAG}\`](${SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...release/${NEXT_TAG})."
+            echo
+            printf '%s' "$LOG" | python3 "${GITHUB_WORKSPACE}"/.github/create-release-note-body.py "$SERVER_URL" "$GITHUB_REPOSITORY"
+          } > "$BODY"
+          echo "path=${BODY}" >> "$GITHUB_OUTPUT"
+      # 枝の push と PR の作成は PAT で行う（GITHUB_TOKEN で作った PR では pull_request の CI が動かず、必須のチェックが揃わない）
+      - name: Push the version branch
+        id: version_commit
+        if: steps.versions.outputs.next_version != ''
+        env:
+          NEXT_VERSION: ${{ steps.versions.outputs.next_version }}
+          NEXT_TAG: ${{ steps.versions.outputs.next_tag }}
+          BRANCH: ${{ steps.version_branch.outputs.branch }}
+          PUSH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -o pipefail
+          AUTH=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::${AUTH}"
           git config --global user.email "j5ik2o@gmail.com"
           git config --global user.name "Junichi Kato"
-          git diff
-          git add .
-          git commit -m "version up to ${{ steps.versions.outputs.next_tag }}"
-          git push origin main
-          COMMIT_SHA=$(git rev-parse HEAD)
-          echo "commit_sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
-        if: inputs.version != '' || steps.changes.outputs.count > 0 || inputs.level != 'auto'
-      - name: tagging and push tag
-        id: tag_version
-        run: |
-          git tag -a "${{ steps.versions.outputs.next_tag }}" ${{ steps.git_commit_push.outputs.commit_sha }} -m "${{ steps.versions.outputs.next_tag }}"
-          git push origin ${{ steps.versions.outputs.next_tag }}
-          python3 "${GITHUB_WORKSPACE}"/.github/create-release-note-header.py \
-            ${{ github.server_url }} \
-            ${{ github.repository }} \
-            ${{ steps.defines.outputs.prev_tag }} \
-            ${{ steps.versions.outputs.next_tag }} \
-            > changelog.txt
-          git log ${{ steps.defines.outputs.prev_tag }}..${{ steps.versions.outputs.next_tag }} --no-merges --format='%H%x1f%s%x1f%b%x1e' \
-            | python3 "${GITHUB_WORKSPACE}"/.github/create-release-note-body.py "${{ github.server_url }}" "${{ github.repository }}" >> changelog.txt
-        if: inputs.version != '' || steps.changes.outputs.count > 0 || inputs.level != 'auto'
-      - name: Create a GitHub release
-        uses: actions/create-release@v1
+          git switch -c "$BRANCH"
+          python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py set-version "$NEXT_VERSION"
+          git add version
+          git commit -m "version up to ${NEXT_TAG}"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH}" \
+            git push origin "HEAD:refs/heads/${BRANCH}"
+      - name: Open the version pull request
+        id: version_pr
+        if: steps.versions.outputs.next_version != ''
         env:
-          GITHUB_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          NEXT_TAG: ${{ steps.versions.outputs.next_tag }}
+          BRANCH: ${{ steps.version_branch.outputs.branch }}
+          BODY: ${{ steps.pr_body.outputs.path }}
+          REHEARSAL: ${{ inputs.rehearsal }}
+        run: |
+          TITLE="version up to ${NEXT_TAG}"
+          DRAFT=()
+          if [[ "$REHEARSAL" == true ]]; then
+            TITLE="${TITLE} (rehearsal, do not merge)"
+            DRAFT=(--draft)
+          fi
+          PR_URL=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+            --title "$TITLE" --body-file "$BODY" "${DRAFT[@]}")
+          echo "$PR_URL"
+          echo "number=${PR_URL##*/}" >> "$GITHUB_OUTPUT"
+      - name: Publish the review-thread status of the pull request
+        if: steps.versions.outputs.next_version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.version_pr.outputs.number }}
+        run: |
+          gh workflow run review-thread-resolution.yml --repo "$GITHUB_REPOSITORY" --ref main -f pr_number="$PR_NUMBER"
+  tag:
+    name: Tag the merged version
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'j5ik2o/event-store-adapter-go'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: release-tag
+      cancel-in-progress: false
+    # 書き込みの token を持つので、checkout のほかに action を使わない（関門は Python の標準ライブラリだけで動く）
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.trigger.outputs.tag }}
+      state: ${{ steps.state.outputs.state }}
+      module: ${{ steps.trigger.outputs.module }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          tag_name: ${{ steps.versions.outputs.next_tag }}
-          release_name: Release ${{ steps.versions.outputs.next_tag }}
-          body_path: changelog.txt
-        if: inputs.version != '' || steps.changes.outputs.count > 0 || inputs.level != 'auto'
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the merged commit against the release gate
+        id: trigger
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -o pipefail
+          GATE="${RUNNER_TEMP}/release-gate"
+          bash "${GITHUB_WORKSPACE}"/.github/release-gate-inputs.sh "$RELEASE_SHA" "$GATE"
+          RESULT=$(python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py check --mode tag \
+            --repository "$GITHUB_REPOSITORY" --sha "$RELEASE_SHA" --on-main "$(cat "${GATE}/on-main")" \
+            --parents "${GATE}/parents" \
+            --parent-version "${GATE}/parent-version" --version-file "${GATE}/version" \
+            --changed-files "${GATE}/changed-files" --pulls "${GATE}/pulls.json" \
+            --remote-tags "${GATE}/remote-tags" --go-mod "${GATE}/go-mod" --proxy-list "${GATE}/proxy-list")
+          echo "$RESULT"
+          if [[ -n "$RESULT" ]]; then
+            echo "$RESULT" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Report the tag that would be pushed
+        id: tag_summary
+        if: steps.trigger.outputs.tag != '' && env.PUSH_RELEASE_TAG != 'true'
+        env:
+          RELEASE_TAG: ${{ steps.trigger.outputs.tag }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          {
+            echo "## Release tag not pushed"
+            echo
+            echo "The release gate passed. The tag job would push \`${RELEASE_TAG}\` on \`${RELEASE_SHA}\`."
+            echo "Tag pushing is off (\`PUSH_RELEASE_TAG\` is \`'false'\` in \`release.yml\`), so nothing is published."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::release gate passed; ${RELEASE_TAG} on ${RELEASE_SHA} is not pushed (PUSH_RELEASE_TAG is 'false')"
+      # タグの push が公開（proxy.golang.org）。push が失敗しても、リモートのタグが同じコミットを指していれば成功とみなす
+      - name: Push the release tag
+        id: release_tag
+        if: steps.trigger.outputs.state == 'new' && env.PUSH_RELEASE_TAG == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.trigger.outputs.tag }}
+          RELEASE_SHA: ${{ github.sha }}
+          PUSH_TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -o pipefail
+          AUTH=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::${AUTH}"
+          git config --global user.email "j5ik2o@gmail.com"
+          git config --global user.name "Junichi Kato"
+          git tag -f -a "$RELEASE_TAG" "$RELEASE_SHA" -m "$RELEASE_TAG"
+          if ! GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH}" \
+            git push origin "refs/tags/${RELEASE_TAG}"; then
+            REMOTE_SHA=$(git ls-remote origin "refs/tags/${RELEASE_TAG}^{}" | cut -f1)
+            if [[ "$REMOTE_SHA" != "$RELEASE_SHA" ]]; then
+              echo "::error::tag ${RELEASE_TAG} could not be pushed (remote: ${REMOTE_SHA:-none})"
+              exit 1
+            fi
+            echo "tag ${RELEASE_TAG} was pushed by another run on the same commit"
+          fi
+      # 後続（confirm と github-release）を動かす state。PUSH_RELEASE_TAG が 'false' なら空（何も公開していない）
+      - name: Decide whether to confirm the release
+        id: state
+        if: steps.trigger.outputs.state != '' && env.PUSH_RELEASE_TAG == 'true'
+        env:
+          STATE: ${{ steps.trigger.outputs.state }}
+        run: |
+          echo "state=${STATE}" >> "$GITHUB_OUTPUT"
+  confirm:
+    name: Check the Go module proxy
+    needs: tag
+    if: needs.tag.outputs.state != ''
+    runs-on: ubuntu-latest
+    # go-proxy.py の締め切り（42 分）は、ジョブの上限より短い。時間切れは失敗で終わり、殺されない
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the proxy serves and lists the version
+        id: confirm
+        env:
+          RELEASE_TAG: ${{ needs.tag.outputs.tag }}
+          RELEASE_SHA: ${{ github.sha }}
+          MODULE: ${{ needs.tag.outputs.module }}
+        run: |
+          python3 "${GITHUB_WORKSPACE}"/.github/go-proxy.py confirm --module "$MODULE" --version "$RELEASE_TAG" \
+            --sha "$RELEASE_SHA" --interval 300 --attempts 8 --deadline 2520
+  github-release:
+    name: Create the GitHub release
+    needs: [tag, confirm]
+    if: needs.confirm.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # concurrency は付けない（待ちが同じグループの後のジョブに置き換えられ、公開した版のリリースが作られないことがある）。
+    # Latest は、作ったあとの手順が一覧を読み直して直す（何度動いても同じ結果）
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Create the GitHub release
+        id: github_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.tag.outputs.tag }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -o pipefail
+          # リリースの一覧は1回で読む。読めなければ止める（照会の失敗を「リリースなし」と見ない）
+          RELEASED=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[].tag_name')
+          if grep -qxF "$RELEASE_TAG" <<< "$RELEASED"; then
+            echo "the GitHub release ${RELEASE_TAG} already exists"
+            exit 0
+          fi
+          # 基点は、前にある正式版のタグのうち GitHub のリリースがあるもの（公開を確かめた版）。見つからなければ直前のタグ
+          PREV_TAG=""
+          CANDIDATES=$(git tag --merged "${RELEASE_TAG}^" --list 'v[0-9]*' --sort=-version:refname)
+          for CANDIDATE in $CANDIDATES; do
+            if [[ "$CANDIDATE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && grep -qxF "$CANDIDATE" <<< "$RELEASED"; then
+              PREV_TAG="$CANDIDATE"
+              break
+            fi
+          done
+          if [[ -z "$PREV_TAG" ]]; then
+            PREV_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' "${RELEASE_TAG}^")
+          fi
+          echo "release notes from ${PREV_TAG}"
+          NOTES="${RUNNER_TEMP}/release-notes.md"
+          python3 "${GITHUB_WORKSPACE}"/.github/create-release-note-header.py \
+            "$SERVER_URL" "$GITHUB_REPOSITORY" "$PREV_TAG" "$RELEASE_TAG" > "$NOTES"
+          LOG=$(git log "${PREV_TAG}..${RELEASE_TAG}" --no-merges --format='%H%x1f%s%x1f%b%x1e')
+          printf '%s' "$LOG" | python3 "${GITHUB_WORKSPACE}"/.github/create-release-note-body.py "$SERVER_URL" "$GITHUB_REPOSITORY" >> "$NOTES"
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Release ${RELEASE_TAG}" --notes-file "$NOTES" --latest=false
+      - name: Mark the greatest release as latest
+        id: latest_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.tag.outputs.tag }}
+        run: |
+          set -o pipefail
+          # 一覧（下書きを除く）と今のタグから、最大の正式版（プレリリースを除く）を Latest にする
+          RELEASED=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select(.draft | not) | .tag_name')
+          LATEST_TAG=$(printf '%s\n%s\n' "$RELEASED" "$RELEASE_TAG" \
+            | python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py latest-tag)
+          if [[ -z "$LATEST_TAG" ]]; then
+            echo "::error::no GitHub release of a version vX.Y.Z exists"
+            exit 1
+          fi
+          echo "the greatest release is ${LATEST_TAG}; mark it latest"
+          gh release edit "$LATEST_TAG" --repo "$GITHUB_REPOSITORY" --latest

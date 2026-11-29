@@ -1,0 +1,35 @@
+# Release path model (Quint)
+
+`release_path.qnt` models the release path: the version pull request, the merge, the release gate, the tag, the publish target, the checks after publishing and the GitHub release. `release_path_test.qnt` runs fixed paths through the model.
+
+The model was written for the release path design of the event-store-adapter repositories (the js shape of j5ik2o/event-store-adapter-js#1158 applied to java, kotlin, scala, rs and go). This repository is event-store-adapter-go. The model is the one of j5ik2o/event-store-adapter-rs (`.github/quint/` at `bde9f7f`) with the go changes of R7 added. The new constants default to the old behaviour, so the instances of the other languages keep their behaviour:
+
+- `PROXY_PRECHECK`: the gate reads the proxy list (`@v/list`). `gateLatest` (the greatest version the gate compares with) is the greater of the greatest remote release tag and the greatest version the proxy lists, so deleting a tag does not lower it.
+- `TAG_DELETION`: tags may be deleted (0: never, 1: only after the proxy shows the version, 2: at any time). `everTagged` keeps every tag that was ever pushed, and I1, I5, `legacyFromItsTag` and I8b read it.
+- `EXISTS_RESUMES`: when the tag already points at the commit, the gate returns `exists` and the run goes on to the confirmation and the release (`false` is the rs shape, which does nothing).
+- `tagJobAt(id, d, crashAfterPush)`: the tag job can fail after it pushed the tag (for go, after it published). The guards `canPoll`, `canRerunConfirm` and `releaseReady` are predicates, and the go invariants I8d `goReleaseRecoverable` and I8e `goUnconfirmedTagResumes` use the same predicates.
+
+The go instances have the shape of `release.yml`:
+
+- `TAG_IS_PUBLISH = true`: pushing the tag publishes the version; there is no publish job.
+- `RELEASE_AFTER_CONFIRM = true`: the GitHub release is created only after the proxy serves the version (I17).
+- `CONFIRM_ATTEMPTS = 8`, at most 7 checks of delay: the 40-minute wait covers the 30 minutes the proxy may remember a miss.
+
+`go`, `goTagDeleted` and `goSlowProxy` are expected to have no violation. `goManualTags` (a tag pushed by hand; the remaining risk that CONTRIBUTING forbids), `goNoProxyPrecheck`, `goDeleteBeforeVisible` (a tag deleted before the proxy shows it; the gate cannot see it), `goReleaseNotGated`, `goShortConfirm` (a wait shorter than the proxy delay, as in js#1161), `goNoRerunConfirm` and `goExistsStops` are expected to violate an invariant. `goPathsTest` runs the fixed go paths: the release waits for the confirmation, a timeout is recovered by re-running only the confirmation, a tag job that fails after the push goes on through `exists` without tagging twice, and a deleted tag does not lower the greatest version.
+
+Outside the model (the tests in `.github/test_*.py` check them): the bytes of `version` and `go.mod`, `Origin.Hash` of the proxy, broken proxy responses, and the deadlines of the requests.
+
+`scalaBeforeR5` (the scala shape before R5) violates `noDuplicatePublish` in the rs model as well (j5ik2o/event-store-adapter-rs#385). Until rs fixes it, `full` runs it with `safetyExceptDupPublish` (every invariant of `safety` except `noDuplicatePublish`), so that the go changes still run through it.
+
+## Running
+
+```sh
+bash .github/quint/run-quint.sh ci          # what CI runs: typecheck, every quint test, 3 go and 9 negative go instances with 500 samples
+bash .github/quint/run-quint.sh full 3000   # every instance; run it locally when the model changes and put the result in the pull request
+```
+
+The script uses `quint` from `PATH`, or the command in `QUINT` (CI uses `npx --yes @informalsystems/quint@0.32.0`). It runs one check at a time.
+
+quint fetches its Rust evaluator (`evaluator/v0.6.0`) from the GitHub API without authentication when `$QUINT_HOME/rust-evaluator-v0.6.0/quint_evaluator` is missing (`QUINT_HOME` defaults to `~/.quint`). That API allows 60 requests an hour per IP, which shared runners often have used up. CI therefore runs `fetch-evaluator.sh` first: it downloads the evaluator with `gh` and the job's token, checks its SHA-256, and puts it in `$QUINT_HOME`.
+
+When `release-gate.py` or `go-proxy.py` changes what it decides, change the model first, then the code.
