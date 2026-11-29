@@ -13,7 +13,7 @@ The go instances have the shape of `release.yml`:
 
 - `TAG_IS_PUBLISH = true`: pushing the tag publishes the version; there is no publish job.
 - `RELEASE_AFTER_CONFIRM = true`: the GitHub release is created only after the proxy serves the version (I17).
-- `CONFIRM_ATTEMPTS = 8`, at most 7 checks of delay: the 40-minute wait covers the 30 minutes the proxy may remember a miss.
+- `CONFIRM_ATTEMPTS = 8`, at most 7 checks of delay: `go-proxy.py confirm` starts the k-th check at t0 + 5k minutes (k = 0 to 7), so the last check starts 35 minutes after the first, after the 30 minutes the proxy may remember a miss. The script stops at 42 minutes (its deadline), before the job limit of 45 minutes.
 
 `go`, `goTagDeleted` and `goSlowProxy` are expected to have no violation. `goManualTags` (a tag pushed by hand; the remaining risk that CONTRIBUTING forbids), `goNoProxyPrecheck`, `goDeleteBeforeVisible` (a tag deleted before the proxy shows it; the gate cannot see it), `goReleaseNotGated`, `goShortConfirm` (a wait shorter than the proxy delay, as in js#1161), `goNoRerunConfirm` and `goExistsStops` are expected to violate an invariant. `goPathsTest` runs the fixed go paths: the release waits for the confirmation, a timeout is recovered by re-running only the confirmation, a tag job that fails after the push goes on through `exists` without tagging twice, and a deleted tag does not lower the greatest version.
 

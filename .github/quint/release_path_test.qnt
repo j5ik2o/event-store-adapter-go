@@ -753,7 +753,10 @@ module goPathsTest {
   run goTimeoutThenRerunConfirmTest =
     mergedRelease
       .then(tagJobAt(2, 3, false))
-      .then(confirmPoll(2)).then(confirmPoll(2))
+      .then(confirmPoll(2))
+      // 公開は済み（jobOk）でも、確認の前はリリースを作れない（RELEASE_AFTER_CONFIRM を外すと落ちる。#503 の CodeRabbit の指摘）
+      .expect(s.jobOk.contains(2) and s.confirm.get(2).status == Waiting and not(releaseReady(s, 2)))
+      .then(confirmPoll(2))
       .expect(s.confirm.get(2).status == TimedOut and not(releaseReady(s, 2)) and canRerunConfirm(s, 2) and safety)
       .then(rerunConfirm(2))
       .then(confirmPoll(2))
@@ -782,8 +785,11 @@ module goPathsTest {
       .then(cancelPendingTag(2))
       .then(tagJobAt(3, 0, false))
       .expect(isVisible(s, 3))
+      .then(confirmPoll(3))
+      .expect(releaseReady(s, 3))
       .then(deleteTag(3))
-      .expect(latestTag(s) == 1 and gateLatest(s) == 3 and safety)
+      // 消したタグには、gh release create --verify-tag がリリースを作れない（#503 の CodeRabbit の指摘）
+      .expect(latestTag(s) == 1 and gateLatest(s) == 3 and not(releaseReady(s, 3)) and safety)
       .then(rerunCancelledTag(2))
       .then(tagJobAt(2, 0, false))
       .expect(not(s.tags.keys().contains(2)) and s.tagFailed.contains(2) and s.publishOrder == [3] and safety)

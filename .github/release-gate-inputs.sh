@@ -36,9 +36,14 @@ git ls-remote --tags origin > "${out}/remote-tags"
 # コミットの go.mod と、そこから読んだモジュールの道筋。読めなければ止まる（関門 6 を通らない形）
 git cat-file blob "${sha}:go.mod" > "${out}/go-mod"
 python3 "${github}/release-gate.py" module-path --file "${out}/go-mod" > "${out}/module"
-# その道筋のプロキシの一覧。照会の失敗は止まる（「無い」と読まない）
+# その道筋のプロキシの一覧。照会の失敗は止まる（「無い」と読まない）。
+# コミットの版のタグがもうそのコミットを指すとき（打ち済みの再実行）は、関門が一覧を見ないので読まない
+tag_args=()
+if [[ -f "${out}/version" ]]; then
+  tag_args=(--tag "v$(tr -d '\n' < "${out}/version")" --sha "$sha")
+fi
 python3 "${github}/go-proxy.py" list --module "$(cat "${out}/module")" --remote-tags "${out}/remote-tags" \
-  --out "${out}/proxy-list"
+  --out "${out}/proxy-list" ${tag_args[@]+"${tag_args[@]}"}
 
 # マージの直後は、コミットと PR の関連付けがまだ返らないことがある。一時的な失敗と空の応答だけを数回やり直す。
 attempts=5

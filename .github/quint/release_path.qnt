@@ -207,6 +207,9 @@ module release_path {
     r.jobOk.contains(v),              // 公開のジョブが成功で終わった（needs.release の出力が published か PUBLISHED。#934）
     RELEASE_AFTER_CONFIRM implies (r.confirm.keys().contains(v) and r.confirm.get(v).status == Confirmed), // rs（R6）・go（R7）
     not(r.releases.contains(v)),
+    // go（#503 の CodeRabbit の指摘）：gh release create --verify-tag は、リモートにタグが無いと作れない。
+    // タグを消さない構成（TAG_DELETION = 0）では、いつも真
+    TAG_DELETION > 0 implies r.tags.keys().contains(v),
   }
 
   pure def strictlyIncreasing(xs: List[int]): bool =

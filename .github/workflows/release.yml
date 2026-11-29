@@ -164,8 +164,14 @@ jobs:
           NEXT_TAG: ${{ steps.versions.outputs.next_tag }}
         run: |
           BRANCH="release/${NEXT_TAG}"
-          if git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" > /dev/null; then
-            echo "::error::branch ${BRANCH} already exists; merge or close its pull request and delete the branch first"
+          # --exit-code の 2 は「その ref が無い」。ほかの失敗（通信など）を「無い」と読まない（#503 の CodeRabbit の指摘）
+          STATUS=0
+          git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" > /dev/null || STATUS=$?
+          if [[ "$STATUS" -eq 0 ]]; then
+            echo "::error::branch ${BRANCH} already exists; merge or close its pull request (if any) and delete the branch, then re-run"
+            exit 1
+          elif [[ "$STATUS" -ne 2 ]]; then
+            echo "::error::could not read the branches of origin (git ls-remote exited with ${STATUS}); re-run the job"
             exit 1
           fi
           echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
@@ -383,11 +389,17 @@ jobs:
           SERVER_URL: ${{ github.server_url }}
         run: |
           set -o pipefail
-          # リリースの一覧は1回で読む。読めなければ止める（照会の失敗を「リリースなし」と見ない）
-          RELEASED=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[].tag_name')
+          # リリースの一覧は1回で読む。読めなければ止める（照会の失敗を「リリースなし」と見ない）。
+          # 下書きは公開されたリリースとして数えない（ノートの基点にも使わない。#503 の CodeRabbit の指摘）
+          DRAFTS=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select(.draft) | .tag_name')
+          RELEASED=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select(.draft | not) | .tag_name')
           if grep -qxF "$RELEASE_TAG" <<< "$RELEASED"; then
             echo "the GitHub release ${RELEASE_TAG} already exists"
             exit 0
+          fi
+          if grep -qxF "$RELEASE_TAG" <<< "$DRAFTS"; then
+            echo "::error::a draft release ${RELEASE_TAG} exists; the workflow does not create drafts, so a person publishes or deletes it, then re-runs this job"
+            exit 1
           fi
           # 基点は、前にある正式版のタグのうち GitHub のリリースがあるもの（公開を確かめた版）。見つからなければ直前のタグ
           PREV_TAG=""
@@ -416,13 +428,28 @@ jobs:
           RELEASE_TAG: ${{ needs.tag.outputs.tag }}
         run: |
           set -o pipefail
-          # 一覧（下書きを除く）と今のタグから、最大の正式版（プレリリースを除く）を Latest にする
-          RELEASED=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select(.draft | not) | .tag_name')
-          LATEST_TAG=$(printf '%s\n%s\n' "$RELEASED" "$RELEASE_TAG" \
-            | python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py latest-tag)
-          if [[ -z "$LATEST_TAG" ]]; then
-            echo "::error::no GitHub release of a version vX.Y.Z exists"
-            exit 1
-          fi
-          echo "the greatest release is ${LATEST_TAG}; mark it latest"
-          gh release edit "$LATEST_TAG" --repo "$GITHUB_REPOSITORY" --latest
+          # 一覧（下書きを除く）と今のタグから、最大の正式版（プレリリースを除く）を Latest にする。
+          # 印を付けたあとで一覧を読み直し、最大の版が変わっていれば付け直す。版の違う実行が重なり、古い実行が
+          # 読んだあとに新しい版の実行が Latest を付けても、最後に印を付けた実行は、そのあとの一覧で確かめてから終わる
+          # （#503 の Codex の指摘）。
+          greatest() {
+            local released
+            released=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select(.draft | not) | .tag_name')
+            printf '%s\n%s\n' "$released" "$RELEASE_TAG" | python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py latest-tag
+          }
+          LATEST_TAG=$(greatest)
+          for ATTEMPT in 1 2 3 4 5; do
+            if [[ -z "$LATEST_TAG" ]]; then
+              echo "::error::no GitHub release of a version vX.Y.Z exists"
+              exit 1
+            fi
+            echo "the greatest release is ${LATEST_TAG}; mark it latest (${ATTEMPT})"
+            gh release edit "$LATEST_TAG" --repo "$GITHUB_REPOSITORY" --latest
+            CHECKED=$(greatest)
+            if [[ "$CHECKED" == "$LATEST_TAG" ]]; then
+              exit 0
+            fi
+            LATEST_TAG="$CHECKED"
+          done
+          echo "::error::the greatest release kept changing; re-run this job"
+          exit 1

@@ -81,14 +81,14 @@ FATAL = {'other hash', 'no origin', 'no hash'}
 
 
 def reference_confirm(script, attempts):
-    """参照の判定：最初の attempts 回のうち、致命的な .info（Hash が違う、Origin か Hash が無い）が先に来れば失敗、
+    """参照の判定（終了コード, 試みた回数）：最初の attempts 回のうち、致命的な .info（Hash が違う、Origin か Hash が無い）が先に来れば失敗、
     .info が ok で一覧に版の行がある回が先に来れば成功、どちらも無ければ時間切れの失敗。"""
-    for info, listed in script[:attempts]:
+    for number, (info, listed) in enumerate(script[:attempts], 1):
         if info in FATAL:
-            return 1
+            return 1, number
         if info == 'ok' and listed == 'listed':
-            return 0
-    return 1
+            return 0, number
+    return 1, attempts
 
 
 class ConfirmProperties(unittest.TestCase):
@@ -124,7 +124,7 @@ class ConfirmProperties(unittest.TestCase):
                     code = 1
         finally:
             proxy.http = original
-        self.assertEqual(code, reference_confirm(padded, 8))
+        self.assertEqual((code, len(clock.starts)), reference_confirm(padded, 8))
         self.assertEqual(clock.starts, [300.0 * k for k in range(len(clock.starts))])
         self.assertLessEqual(len(clock.starts), 8)
         self.assertLessEqual(clock.now, 2520)

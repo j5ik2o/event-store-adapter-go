@@ -138,6 +138,12 @@ class Deadline:
     def remaining(self):
         return max(0.0, self.end - self.clock())
 
+    def child(self, seconds):
+        """seconds 秒の締め切り。親の締め切りより後には終わらない（#503 の CodeRabbit の指摘）。"""
+        deadline = Deadline(seconds, self.clock)
+        deadline.end = min(deadline.end, self.end)
+        return deadline
+
 
 def response_socket(response):
     """応答の socket。CPython の http.client では、HTTPResponse.fp は socket.makefile('rb') の BufferedReader で、
@@ -214,12 +220,29 @@ def complete(response, body):
 
 def http(url, deadline, timeout=60):
     """GET して Response を返す。接続の失敗、時間切れ、本文の途中の切断、Content-Length に足りない本文は code=None。
-    1回の照会は timeout 秒まで、締め切りの残りで打ち切る。残りが無ければ照会しない。"""
+    1回の照会は timeout 秒まで、締め切りの残りで打ち切る。残りが無ければ照会しない。
+    接続と見出しの受信は、urlopen の timeout が1回の受信ごとにしかかからないので、照会を別の thread で動かし、
+    1回の照会の上限を過ぎたら待たずに失敗にする（見出しが少しずつ届く場合。#503 の CodeRabbit の指摘）。
+    締め切りを過ぎてから終わった照会の結果は使わない。"""
     left = deadline.remaining()
     if left <= 0:
         return Response(None)
+    limit = min(timeout, left)
+    single = deadline.child(limit)
+    results = []
+    worker = threading.Thread(target=lambda: results.append(request_once(url, single, timeout)), daemon=True)
+    worker.start()
+    worker.join(limit)
+    if worker.is_alive() or not results or deadline.remaining() <= 0:
+        return Response(None)
+    return results[0]
+
+
+def request_once(url, single, timeout):
+    left = single.remaining()
+    if left <= 0:
+        return Response(None)
     request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT, 'Cache-Control': 'no-cache'})
-    single = Deadline(min(timeout, left), deadline.clock)
     try:
         try:
             with urllib.request.urlopen(request, timeout=min(timeout, left)) as response:
@@ -250,10 +273,32 @@ def check_module_arg(module):
 
 # ---------------------------------------------------------------- コマンド
 
+def tagged_at(ls_remote, tag, sha):
+    """タグ tag がリモートで sha を指しているか（注釈つきタグは ^{} の先）。"""
+    peeled = plain = None
+    for line in ls_remote.splitlines():
+        if '\t' not in line:
+            continue
+        commit, ref = line.split('\t', 1)
+        if ref == f'refs/tags/{tag}^{{}}':
+            peeled = commit
+        elif ref == f'refs/tags/{tag}':
+            plain = commit
+    return (peeled or plain) == sha
+
+
 def list_versions(args, deadline):
     check_module_arg(args.module)
     with open(args.remote_tags, encoding='utf-8') as file:
-        new_major = not has_release_tag_of(args.module, file.read())
+        ls_remote = file.read()
+    if args.tag and args.sha and tagged_at(ls_remote, args.tag, args.sha):
+        # 打ち済みのタグの再実行（push のあとで落ちたジョブ、全体の再実行）。関門は exists を返し、一覧を見ない。
+        # 新しい major の最初の版では、その major のタグがもうあるので、一覧が 404 の間は読めない（#503 の CodeRabbit の指摘）
+        with open(args.out, 'w', encoding='ascii', newline='\n') as file:
+            file.write('')
+        print(f'{args.tag} already points at {args.sha}; the gate does not read the proxy list')
+        return 0
+    new_major = not has_release_tag_of(args.module, ls_remote)
     lines = read_list(http(proxy_url(args.module, 'list'), deadline, args.timeout), new_major)
     with open(args.out, 'w', encoding='ascii', newline='\n') as file:
         file.write(''.join(line + '\n' for line in lines))
@@ -301,6 +346,9 @@ def main(argv, sleep=time.sleep, clock=time.monotonic):
     listing.add_argument('--module', required=True)
     listing.add_argument('--remote-tags', required=True)
     listing.add_argument('--out', required=True)
+    listing.add_argument('--tag', help='the tag of the commit being checked (vX.Y.Z); with --sha, skip the list '
+                                       'when the tag already points at the commit')
+    listing.add_argument('--sha')
     listing.add_argument('--deadline', type=float, default=120)
     listing.add_argument('--timeout', type=float, default=60)
     con = commands.add_parser('confirm')

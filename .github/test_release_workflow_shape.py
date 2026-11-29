@@ -35,9 +35,19 @@ def step(workflow, job_name, name):
 
 
 def triggers(workflow):
-    """`on:` の塊（次の行頭のキーまで）。"""
-    match = re.search(r'^on:(.*?)(?=^\S)', workflow, re.MULTILINE | re.DOTALL)
+    """`on:` の値（同じ行のスカラー・流れの形と、次の行頭のキーまでの塊）。"""
+    match = re.search(r'^(?:on|"on"|\'on\'):(.*?)(?=^\S)', workflow, re.MULTILINE | re.DOTALL)
     return match.group(1) if match else ''
+
+
+def trigger_events(workflow):
+    """`on:` のイベント名。スカラー（on: release）、流れの配列（on: [push, release]）、塊の配列（- release）、
+    塊の写像（release: …）のどれでも読む（#503 の CodeRabbit の指摘）。"""
+    on = triggers(workflow)
+    first, _, rest = on.partition('\n')
+    events = set(re.findall(r'[A-Za-z_]+', first.split('#', 1)[0]))
+    events |= set(re.findall(r'(?m)^  (?:- )?([A-Za-z_]+)\s*:?\s*(?:#.*)?$', rest))
+    return events
 
 
 class ReleaseWorkflowShapeTest(unittest.TestCase):
@@ -46,7 +56,12 @@ class ReleaseWorkflowShapeTest(unittest.TestCase):
 
     def test_no_direct_push_to_main(self):
         """GH006：main は保護されている。版上げは PR にする。"""
-        self.assertNotRegex(RELEASE, r'git push origin (main|HEAD)\b')
+        # push 先は、版の枝とタグだけ（引用符つきの refspec も読む。#503 の CodeRabbit の指摘）
+        for line in RELEASE.splitlines():
+            if 'git push' in line:
+                self.assertNotRegex(line, r'\bmain\b', line)
+        pushes = re.findall(r'git push origin ("[^"]*"|\S+)', RELEASE)
+        self.assertEqual(pushes, ['"HEAD:refs/heads/${BRANCH}"', '"refs/tags/${RELEASE_TAG}"'])
         self.assertNotIn('create-release@', RELEASE)
 
     def test_permissions(self):
@@ -79,7 +94,8 @@ class ReleaseWorkflowShapeTest(unittest.TestCase):
 
     def test_the_state_is_empty_when_tags_are_not_pushed(self):
         """L5：PUSH_RELEASE_TAG が 'false' なら state は空で、confirm と github-release は動かない。"""
-        self.assertIn("PUSH_RELEASE_TAG: 'true'", RELEASE)
+        # 'false' にする PR（公開を止める）も CI を通る（#503 の CodeRabbit の指摘）
+        self.assertRegex(RELEASE, r"(?m)^  PUSH_RELEASE_TAG: '(true|false)'$")
         state = step(RELEASE, 'tag', 'Decide whether to confirm the release')
         self.assertIn("env.PUSH_RELEASE_TAG == 'true'", state)
         self.assertIn('state: ${{ steps.state.outputs.state }}', job(RELEASE, 'tag'))
@@ -108,7 +124,14 @@ class ReleaseWorkflowShapeTest(unittest.TestCase):
         self.assertNotIn('github.ref_name', RELEASE)
         latest = step(RELEASE, 'github-release', 'Mark the greatest release as latest')
         self.assertIn('select(.draft | not)', latest)
+        create = step(RELEASE, 'github-release', 'Create the GitHub release')
+        self.assertIn("RELEASED=$(gh api --paginate \"repos/${GITHUB_REPOSITORY}/releases\" --jq '.[] | select(.draft | not) | .tag_name')", create)
+        self.assertIn('a draft release ${RELEASE_TAG} exists', create)
         self.assertIn('release-gate.py latest-tag', latest)
+        # 印を付けたあとに一覧を読み直して確かめる（重なった実行が古い版を Latest に戻さない。#503 の Codex の指摘）
+        edit = latest.index('gh release edit "$LATEST_TAG"')
+        self.assertIn('CHECKED=$(greatest)', latest[edit:])
+        self.assertIn('if [[ "$CHECKED" == "$LATEST_TAG" ]]', latest[edit:])
 
     def test_the_confirmation(self):
         confirm = job(RELEASE, 'confirm')
@@ -141,16 +164,28 @@ class ReleaseWorkflowShapeTest(unittest.TestCase):
 
 
 class WorkflowTriggersTest(unittest.TestCase):
+    def test_the_trigger_reader(self):
+        cases = {
+            'on: release\njobs:\n': {'release'},
+            'on: [push, create]\njobs:\n': {'push', 'create'},
+            'on:\n  - push\n  - release\njobs:\n': {'push', 'release'},
+            'on:\n  push:\n    tags:\n      - v*\n  create:\njobs:\n': {'push', 'create'},
+            'on:\n  workflow_dispatch:\n    inputs:\n      release:\n        type: string\njobs:\n': {'workflow_dispatch'},
+        }
+        for text, events in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(trigger_events(text), events)
+
     def test_no_workflow_starts_on_tags_creation_or_releases(self):
         """L2：タグは GITHUB_TOKEN で push し、リリースも GITHUB_TOKEN で作る。どちらもほかのワークフローを起こさない。
         タグやリリースで起きるワークフローを足すなら、PAT にするか、needs で同じ実行につなぐ。"""
         for path in sorted(WORKFLOWS.glob('*.y*ml')):
             with self.subTest(path=path.name):
-                on = triggers(path.read_text())
-                self.assertNotRegex(on, r'(?m)^\s+tags(-ignore)?:', f'{path.name} starts on tags')
-                self.assertNotRegex(on, r'(?m)^\s+(create|release):', f'{path.name} starts on create or release')
-                self.assertNotRegex(on, r'\b(create|release)\b\s*[,\]]', f'{path.name} starts on create or release')
+                text = path.read_text()
+                on = triggers(text)
                 self.assertTrue(on.strip(), f'{path.name} has no on: block that the test can read')
+                self.assertNotRegex(on, r'(?m)^\s+tags(-ignore)?:', f'{path.name} starts on tags')
+                self.assertFalse(trigger_events(text) & {'create', 'release'}, f'{path.name} starts on create or release')
 
 
 class CiShapeTest(unittest.TestCase):

@@ -54,6 +54,16 @@ class ProxyStub:
                 replies = stub.routes.get(self.path, [(404, b'not found', None)])
                 reply = replies.pop(0) if len(replies) > 1 else replies[0]
                 code, body, length = reply
+                if body == 'slow-headers':
+                    try:
+                        self.wfile.write(b'HTTP/1.1 200 OK\r\n')
+                        for _ in range(100):
+                            self.wfile.write(b'X-Slow: 1\r\n')
+                            self.wfile.flush()
+                            time.sleep(0.1)
+                    except OSError:
+                        pass
+                    return
                 self.send_response(code)
                 if body == 'drip':
                     self.send_header('Content-Length', '100')
@@ -98,10 +108,10 @@ class StubTest(unittest.TestCase):
         self.tags.write_text(TAGS)
         self.out = Path(self.directory.name) / 'proxy-list'
 
-    def list_main(self, module=V5, deadline='10'):
+    def list_main(self, module=V5, deadline='10', extra=()):
         with redirect_stdout(io.StringIO()):
             return proxy.main(['go-proxy.py', 'list', '--module', module, '--remote-tags', str(self.tags),
-                               '--out', str(self.out), '--deadline', deadline, '--timeout', '5'])
+                               '--out', str(self.out), '--deadline', deadline, '--timeout', '5', *extra])
 
 
 class ListTest(StubTest):
@@ -162,6 +172,20 @@ class ListTest(StubTest):
         self.assertEqual(self.list_main(deadline='1'), 1)
         self.assertLess(time.monotonic() - started, 5)
 
+    def test_a_tagged_commit_skips_the_list(self):
+        """打ち済みの再実行：新しい major の最初の版を打ったあとは、その major のタグがあるので一覧の 404 は失敗になる。
+        関門は exists を返して一覧を見ないので、読まない（#503 の CodeRabbit の指摘）。"""
+        self.tags.write_text(TAGS + f'{"9" * 40}\trefs/tags/v6.0.0\n{SHA}\trefs/tags/v6.0.0^{{}}\n')
+        self.stub.set(f'/{V6}/@v/list', (404, b'not found', None))
+        self.assertEqual(self.list_main(V6, extra=('--tag', 'v6.0.0', '--sha', SHA)), 0)
+        self.assertEqual(self.out.read_text(), '')
+        self.assertEqual(self.stub.requests, [])
+        # 別のコミットを指すタグ、ほかの版の --tag では、いつもどおり一覧を読む（ここでは 404 で止まる）
+        for tag, sha in (('v6.0.0', 'e' * 40), ('v6.0.1', SHA)):
+            with self.subTest(tag=tag, sha=sha):
+                self.assertEqual(self.list_main(V6, extra=('--tag', tag, '--sha', sha)), 1)
+        self.assertEqual(self.stub.requests, [f'/{V6}/@v/list'] * 2)
+
     def test_bad_module_arguments(self):
         for module in ('', 'x', f'{V5}//x', f'{V5} ', 'GITHUB.COM/x/y'):
             with self.subTest(module=module):
@@ -214,6 +238,14 @@ class ConfirmStubTest(StubTest):
                 self.stub.set(f'/{V5}/@v/list', (200, b'v5.2.0\n', None))
                 self.assertEqual(self.confirm()[0], 1)
                 self.assertEqual(self.stub.requests, [f'/{V5}/@v/v5.2.0.info'])
+
+    def test_a_transient_failure_is_retried(self):
+        self.stub.set(f'/{V5}/@v/v5.2.0.info', (502, b'x', None), (200, info(), None))
+        self.stub.set(f'/{V5}/@v/list', (200, b'v5.2.0\n', None))
+        code, clock = self.confirm()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.stub.requests, [f'/{V5}/@v/v5.2.0.info'] * 2 + [f'/{V5}/@v/list'])
+        self.assertEqual(clock.now, 300)
 
     def test_failures_wait(self):
         for label, reply in (('server error', (502, b'x', None)), ('gone', (410, b'gone', None)),
@@ -334,6 +366,19 @@ class HttpTest(unittest.TestCase):
         started = time.monotonic()
         self.assertEqual(self.get('/drip', deadline=30, timeout=1), proxy.Response(None))
         self.assertLess(time.monotonic() - started, 5)
+
+    def test_slow_headers_stop_at_the_single_request_limit(self):
+        self.stub.set('/slow', (200, 'slow-headers', None))
+        started = time.monotonic()
+        self.assertEqual(self.get('/slow', deadline=30, timeout=1), proxy.Response(None))
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_the_single_request_deadline_ends_with_the_parent(self):
+        clock = FakeClock()
+        parent = proxy.Deadline(10, clock)
+        clock.now = 9.5
+        self.assertEqual(parent.child(60).end, parent.end)
+        self.assertEqual(parent.child(0.1).end, 9.6)
 
     def test_no_request_after_the_deadline(self):
         self.stub.set('/ok', (200, b'abc', None))
