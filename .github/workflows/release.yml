@@ -432,12 +432,17 @@ jobs:
           # 印を付けたあとで一覧を読み直し、最大の版が変わっていれば付け直す。版の違う実行が重なり、古い実行が
           # 読んだあとに新しい版の実行が Latest を付けても、最後に印を付けた実行は、そのあとの一覧で確かめてから終わる
           # （#503 の Codex の指摘）。
+          # コマンド置換 $(...) の中では errexit が切れる。一覧の照会の失敗を明示の return で返し、呼ぶ側も確かめる
+          # （照会の失敗を「その実行の版だけ」と読んで、古い版を Latest にしない。#503 の Codex の指摘）
           greatest() {
             local released
-            released=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select(.draft | not) | .tag_name')
-            printf '%s\n%s\n' "$released" "$RELEASE_TAG" | python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py latest-tag
+            released=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select(.draft | not) | .tag_name') || return 1
+            printf '%s\n%s\n' "$released" "$RELEASE_TAG" | python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py latest-tag || return 1
           }
-          LATEST_TAG=$(greatest)
+          if ! LATEST_TAG=$(greatest); then
+            echo "::error::could not read the GitHub releases; re-run this job"
+            exit 1
+          fi
           for ATTEMPT in 1 2 3 4 5; do
             if [[ -z "$LATEST_TAG" ]]; then
               echo "::error::no GitHub release of a version vX.Y.Z exists"
@@ -445,7 +450,10 @@ jobs:
             fi
             echo "the greatest release is ${LATEST_TAG}; mark it latest (${ATTEMPT})"
             gh release edit "$LATEST_TAG" --repo "$GITHUB_REPOSITORY" --latest
-            CHECKED=$(greatest)
+            if ! CHECKED=$(greatest); then
+              echo "::error::could not read the GitHub releases after marking ${LATEST_TAG} latest; re-run this job"
+              exit 1
+            fi
             if [[ "$CHECKED" == "$LATEST_TAG" ]]; then
               exit 0
             fi

@@ -130,7 +130,10 @@ class ReleaseWorkflowShapeTest(unittest.TestCase):
         self.assertIn('release-gate.py latest-tag', latest)
         # 印を付けたあとに一覧を読み直して確かめる（重なった実行が古い版を Latest に戻さない。#503 の Codex の指摘）
         edit = latest.index('gh release edit "$LATEST_TAG"')
-        self.assertIn('CHECKED=$(greatest)', latest[edit:])
+        self.assertIn('if ! CHECKED=$(greatest); then', latest[edit:])
+        # 一覧の照会の失敗は、印を付ける前に止まる（$(...) の中では errexit が切れる。#503 の Codex の指摘）
+        self.assertIn('|| return 1', latest[:edit])
+        self.assertIn('if ! LATEST_TAG=$(greatest); then', latest[:edit])
         self.assertIn('if [[ "$CHECKED" == "$LATEST_TAG" ]]', latest[edit:])
 
     def test_the_confirmation(self):
