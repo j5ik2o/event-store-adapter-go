@@ -14,7 +14,7 @@ read -r -a Q <<< "${QUINT:-quint}"
 mode="${1:-ci}"
 SEED=7
 STEPS=30
-POSITIVE_ALL=(java javaReleasesOnly kotlin kotlinNoManual kotlinReleasesOnly scala scalaNoManual scalaReleasesOnly rs rsNoManual rsReleasesOnly rsNoLatestTagCheck rsVisibleLatest go goTagDeleted goSlowProxy javaR2aOnly scalaBeforeR5:safetyExceptDupPublish javaR2b javaR2bReleasesOnly)
+POSITIVE_ALL=(java javaReleasesOnly kotlin kotlinNoManual kotlinReleasesOnly scala scalaNoManual scalaReleasesOnly rs rsNoManual rsReleasesOnly rsNoLatestTagCheck rsVisibleLatest go goTagDeleted goSlowProxy javaR2aOnly scalaBeforeR5 javaR2b javaR2bReleasesOnly)
 # 前提を外すと破れることを示す instance と、破れる不変条件
 NEGATIVE_ALL=(kotlinNoRequired:legacyBeforeNewer scalaNoRequired:legacyBeforeNewer goManualTags:publishedOnlyFromReleasePR
   jsBefore1161:neverTimesOutAfterPublished wholeRerun:noDuplicatePublish noDeploymentCheck:noDuplicatePublish
@@ -30,7 +30,7 @@ POSITIVE_CI=(go goTagDeleted goSlowProxy)
 NEGATIVE_CI=(goManualTags:publishedOnlyFromReleasePR goNoProxyPrecheck:noDuplicatePublish goNoProxyPrecheck:publishedMonotonic
   goDeleteBeforeVisible:noDuplicatePublish goReleaseNotGated:releaseOnlyAfterConfirmed goShortConfirm:neverTimesOutAfterPublished
   goNoRerunConfirm:goReleaseRecoverable goExistsStops:goReleaseRecoverable goExistsStops:goUnconfirmedTagResumes)
-TESTS=(goPathsTest rsPathsTest javaPathsTest kotlinPathsTest scalaPathsTest javaR2aOnlyTest javaR2bPathsTest confirmBoundaryTest tagRecoveryTest)
+TESTS=(goPathsTest rsPathsTest javaPathsTest kotlinPathsTest scalaPathsTest javaR2aOnlyTest javaR2bPathsTest confirmBoundaryTest tagRecoveryTest legacyTimeoutTest)
 
 if [[ "$mode" == ci ]]; then
   samples=500
@@ -56,7 +56,7 @@ for main in "${TESTS[@]}"; do
   "${Q[@]}" test release_path_test.qnt --main="$main" || failed=1
 done
 for item in "${positive[@]}"; do
-  # 既定は safety。`instance:不変条件` の形は、その不変条件で流す（scalaBeforeR5 は safetyExceptDupPublish。README）
+  # 既定は safety。`instance:不変条件` の形は、その不変条件で流す
   main="${item%%:*}"
   invariant=safety
   if [[ "$item" == *:* ]]; then
