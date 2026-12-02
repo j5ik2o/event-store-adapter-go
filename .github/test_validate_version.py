@@ -72,15 +72,35 @@ class ValidateVersionTest(unittest.TestCase):
 
     def test_versions_are_compared_as_numbers(self):
         self.assert_rejected(validate_version("9.0.0", ("v2.0.0", "v10.0.0")))
+        self.assert_rejected(validate_version("9.0.0", ("v10.0.0", "v2.0.0")))
+
+    def test_pre_release_tag_does_not_block_explicit_release_version(self):
+        tags = ("v5.1.0", "v5.2.0-rc.1")
+        for version in ("5.1.1", "5.2.0"):
+            with self.subTest(version=version):
+                result = validate_version(version, tags)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, f"{version}\n", ""))
+
+    def test_version_not_greater_than_greatest_release_tag_is_rejected_with_pre_release_present(self):
+        tags = ("v5.1.0", "v5.2.0-rc.1")
+        for version in ("5.1.0", "5.0.9", "5.2.0-rc.1"):
+            with self.subTest(version=version):
+                self.assert_rejected(validate_version(version, tags))
 
     def test_existing_tag_of_the_same_name_is_rejected_even_when_a_pre_release_tag_sorts_last(self):
         # `sort -V` lists v5.0.0-alpha.1 after v5.0.0, so the greatest-tag check alone would accept 5.0.0.
         self.assert_rejected(validate_version("5.0.0", ("v4.0.0", "v5.0.0", "v5.0.0-alpha.1")))
 
     def test_missing_or_unreadable_greatest_tag_is_rejected(self):
-        for label, tags in (("no tags", ()), ("not a version", ("v3.0.6", "vfoo"))):
+        for label, version, tags in (
+            ("no tags", "5.0.0", ()),
+            ("only pre-release tags", "5.3.0", ("v5.2.0-rc.1",)),
+            ("not a version", "5.0.0", ("v3.0.6", "vfoo")),
+        ):
             with self.subTest(label=label):
-                self.assert_rejected(validate_version("5.0.0", tags))
+                with self.assertRaises(ValueError):
+                    validate.validate_version(version, tag_list(tags))
+                self.assert_rejected(validate_version(version, tags))
 
     def test_cli_without_a_version_argument_fails(self):
         result = subprocess.run([sys.executable, str(SCRIPT)], input=tag_list(RELEASED_TAGS), text=True, capture_output=True)
