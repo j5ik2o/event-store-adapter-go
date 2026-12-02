@@ -1,0 +1,25 @@
+{
+  "specs": [
+    {
+      "spec": ".github/quint/release_path.qnt",
+      "main": "go",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 180
+    },
+    {
+      "spec": ".github/quint/release_path.qnt",
+      "main": "goTagDeleted",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 180
+    },
+    {
+      "spec": ".github/quint/release_path.qnt",
+      "main": "goSlowProxy",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 180
+    }
+  ]
+}
