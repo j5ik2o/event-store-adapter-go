@@ -3,7 +3,9 @@
 
 Usage: git tag -l 'v*' | sort -V | validate-version.py X.Y.Z
 
-The tags must be listed in `sort -V` order, so the last one is the greatest.
+Compares the requested version against the greatest release tag (vX.Y.Z without
+pre-release or build metadata) by semantic version order, and rejects a version
+whose tag vX.Y.Z already exists.
 Prints the requested version when it is acceptable; otherwise exits non-zero
 without writing to stdout.
 """
@@ -19,23 +21,33 @@ import semver
 RELEASE_VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
 
+def _parse_tag(tag):
+    try:
+        if not tag.startswith("v"):
+            raise ValueError("it does not start with v")
+        return semver.VersionInfo.parse(tag[1:])
+    except ValueError as e:
+        raise ValueError(f"the tag {tag!r} is not a semantic version ({e})") from e
+
+
 def validate_version(requested, sorted_tags):
     if not RELEASE_VERSION.fullmatch(requested):
         raise ValueError(f"the requested version {requested!r} must be X.Y.Z (digits only, no v prefix, pre-release or build metadata)")
     tags = [line for line in sorted_tags.splitlines() if line]
     if not tags:
-        raise ValueError("no v* tag exists, so the requested version cannot be compared with the greatest tag")
+        raise ValueError("no v* tag exists, so the requested version cannot be compared with the greatest release tag")
     if f"v{requested}" in tags:
         raise ValueError(f"the tag v{requested} already exists")
-    latest = tags[-1]
-    try:
-        if not latest.startswith("v"):
-            raise ValueError("it does not start with v")
-        latest_version = semver.VersionInfo.parse(latest[1:])
-    except ValueError as e:
-        raise ValueError(f"the greatest tag {latest!r} is not a semantic version ({e})") from e
+    release_tags = []
+    for tag in tags:
+        version = _parse_tag(tag)
+        if version.prerelease is None and version.build is None:
+            release_tags.append((version, tag))
+    if not release_tags:
+        raise ValueError("no release v* tag exists, so the requested version cannot be compared with the greatest release tag")
+    latest_version, latest = max(release_tags)
     if semver.VersionInfo.parse(requested) <= latest_version:
-        raise ValueError(f"the requested version {requested} must be greater than the greatest tag {latest}")
+        raise ValueError(f"the requested version {requested} must be greater than the greatest release tag {latest}")
     return requested
 
 
