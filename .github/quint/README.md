@@ -2,12 +2,13 @@
 
 `release_path.qnt` models the release path: the version pull request, the merge, the release gate, the tag, the publish target, the checks after publishing and the GitHub release. `release_path_test.qnt` runs fixed paths through the model.
 
-The model was written for the release path design of the event-store-adapter repositories (the js shape of j5ik2o/event-store-adapter-js#1158 applied to java, kotlin, scala, rs and go). This repository is event-store-adapter-go. The model is the one of j5ik2o/event-store-adapter-rs (`.github/quint/` at `bde9f7f`) with the go changes of R7 added. The new constants default to the old behaviour, so the instances of the other languages keep their behaviour:
+The model was written for the release path design of the event-store-adapter repositories (the js shape of j5ik2o/event-store-adapter-js#1158 applied to java, kotlin, scala, rs and go). This repository is event-store-adapter-go. The model is synced with j5ik2o/event-store-adapter-rs (`.github/quint/` at `f3273c4d`, including `rs#399` and `rs#401`) with the go changes of R7 added. The new constants default to the old behaviour, so the instances of the other languages keep their behaviour:
 
 - `PROXY_PRECHECK`: the gate reads the proxy list (`@v/list`). `gateLatest` (the greatest version the gate compares with) is the greater of the greatest remote release tag and the greatest version the proxy lists, so deleting a tag does not lower it.
 - `TAG_DELETION`: tags may be deleted (0: never, 1: only after the proxy shows the version, 2: at any time). `everTagged` keeps every tag that was ever pushed, and I1, I5, `legacyFromItsTag` and I8b read it.
 - `EXISTS_RESUMES`: when the tag already points at the commit, the gate returns `exists` and the run goes on to the confirmation and the release (`false` is the rs shape, which does nothing).
 - `tagJobAt(id, d, crashAfterPush)`: the tag job can fail after it pushed the tag (for go, after it published). The guards `canPoll`, `canRerunConfirm` and `releaseReady` are predicates, and the go invariants I8d `goReleaseRecoverable` and I8e `goUnconfirmedTagResumes` use the same predicates.
+- `TARGET_REFUSES_REPUBLISH` (`rs#401`): when `true`, a duplicate `submit` on an already `Processing` or `Published` version records the version in `publishFailed` (modeling targets such as npm that reject republishing the same version and fail the job; `LEGACY` and `TAG_IS_PUBLISH` are excluded). Existing instances (including `go`) keep `false`. For synchronous targets (`ASYNC_PORTAL = false`), `publishJobAt` records `jobOk` upon normal completion without failure or duplicate refusal; for asynchronous portals (`ASYNC_PORTAL = true`), `publishFailed` on `Failed` is recorded when `confirmPoll` observes `Failed` and transitions `confirm[v]` to `Rejected`.
 
 The go instances have the shape of `release.yml`:
 
@@ -29,7 +30,7 @@ Pre-migration versions (`LEGACY`, e.g. `v5.2.0` in kotlin and scala) are publish
   - If Central Portal resolves to `Failed`: `publishLegacy(v)` can resubmit under R3.
 - **No duplicate legacy publish**: Because `LEGACY` versions never enter `publishPending`, `publishFailed`, or `publishSkipped`, `rerunPublishJob` / `publishJob` (including `OLD_PUBLISH` in `scalaBeforeR5`) can never run on a `LEGACY` version or race with manual `publishLegacy`. This fixes `rs#385`, so `scalaBeforeR5` now runs under full `safety` in `run-quint.sh full`.
 - **Invariant and witness**: `I8d` (`legacyRecoverable`, included in `safety`) asserts that `LEGACY` versions never enter `publishPending`/`publishFailed`/`publishSkipped` and always keep a recoverable `confirm` entry while `inFlightOrDone` and not yet visible. `wLegacyWaitTimedOut` witnesses reachability of the `LEGACY` wait-timeout state, and `legacyTimeoutTest` exercises the `scala#937` path end to end.
-- **Scope and limits**: First-poll clock offset (`rs#386`) is out of scope. Time is abstracted as discrete `confirmPoll` ticks; wall-clock drift and out-of-band workflow edits outside the modeled actions are not modeled.
+- **Scope and limits**: `confirmPoll` polls at the current `clock` (`t0`) first and advances `clock` by 1 only when waiting for the next poll (`rs#386` / `rs#399`), so the `k`-th poll runs at `t0 + (k - 1)` matching the implementation's sleep position. Time is abstracted as discrete `confirmPoll` ticks; wall-clock drift and out-of-band workflow edits outside the modeled actions are not modeled.
 
 ## Running
 
