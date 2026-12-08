@@ -1,23 +1,9 @@
 #!/usr/bin/env python3
-"""リリースの関門。版上げの PR を開く前（check-next）と、main に入ったコミットにタグを打つ前（check）に確かめる。
+"""リリースの関門。版上げの PR を開く前（check-next）と、タグ打ち・既存タグ回復（check・resolve-tag）に確かめる。
 
-j5ik2o/event-store-adapter-rs の .github/release-gate.py（bde9f7f）を写し、go の形に替えたもの（設計 R7 v2 §2.2）。
-- 版のファイルは `version`（中身はちょうど `X.Y.Z\\n`）。
-- go はタグの push が公開になる（proxy.golang.org がタグを拾う）。公開のモードは無く、タグのモードだけ。
-- go だけの条件：major と go.mod のモジュールの道筋の完全一致（関門 6）、プロキシの一覧（`@v/list`）を含めた最大の版
-  （関門 5）、プロキシの一覧に同じ版が無い（関門 8）、同じコミットに打ち済みなら exists を返して確認を続ける。
 標準ライブラリだけを使う（タグのジョブは書き込みの token を持つので、pip install をしない）。
-
-latest-tag                         標準入力のタグ名から、最大の正式版のタグ (vX.Y.Z) を書く（無ければ何も書かない）。
-read-version [--file version]      版のファイルの版を書く。
-set-version <X.Y.Z> [--file ...]   版のファイルを `X.Y.Z\\n` にする。
-module-path [--file go.mod]        go.mod のモジュールの道筋を書く（1行の形だけを受け付ける。N4）。
-check-next <X.Y.Z> --remote-tags F --proxy-list F [--file version] [--go-mod go.mod]
-                                   次の版が、今の版・最大の正式版のタグ・プロキシの一覧の最大より大きく、
-                                   major が go.mod の道筋と合うか（版上げの PR を開く前）。
-check --mode tag ...               コミットが版上げの PR を squash したものかを確かめる。通るなら
-                                   tag=・state=（new か exists）・module= の3行を書く。何もしないときは何も書かない。
-どれも、通らないときは理由を ::error:: で書いて終了コード 1 を返す。
+サブコマンド: latest-tag / read-version / set-version / module-path / check-next / resolve-tag / check。
+通らないときは理由を ::error:: で書いて終了コード 1 を返す。
 """
 import argparse
 import json
@@ -147,6 +133,22 @@ def check_module(version, path):
 
 
 # ---------------------------------------------------------------- タグとプロキシの一覧
+
+def parse_release_tag(tag):
+    """正式版のタグ名（vX.Y.Z）を検証し、版の文字列 X.Y.Z を返す。"""
+    if not isinstance(tag, str) or not tag.startswith('v') or parse(tag[1:]) is None:
+        raise GateError(f'{tag!r} is not a release tag (vX.Y.Z)')
+    return tag[1:]
+
+
+def resolve_tag(tag, tags):
+    """既存の正式版タグ（vX.Y.Z）が remote_tags に存在することを確かめ、指すコミット SHA を返す。"""
+    parse_release_tag(tag)
+    sha = tags.get(tag)
+    if sha is None:
+        raise GateError(f'tag {tag} does not exist on origin')
+    return sha
+
 
 def stable_tags(names):
     return {name: parse(name[1:]) for name in names if name.startswith('v') and parse(name[1:])}
@@ -286,6 +288,24 @@ def check_candidate(candidate):
     return tag, 'new', module
 
 
+def check_confirm_tag(candidate, expected_tag):
+    """既存タグの回復モード（confirm-tag）の関門。(tag, 'exists', module) を返すか GateError。"""
+    expected_version = parse_release_tag(expected_tag)
+    remote = candidate.tags.get(expected_tag)
+    if remote != candidate.sha:
+        raise GateError(f'tag {expected_tag} does not point to {candidate.sha} on origin (remote: {remote or "none"})')
+    if candidate.current is None:
+        raise GateError(f'{candidate.sha} has no {VERSION_FILE}')
+    after = read_version_text(candidate.current)
+    if after != expected_version:
+        raise GateError(f'tag {expected_tag} points to {candidate.sha}, whose {VERSION_FILE} is {after} '
+                        f'(expected {expected_version})')
+    result = check_candidate(candidate)
+    if result is None:
+        raise GateError(f'{candidate.sha} is not a version bump to {expected_version}')
+    return result
+
+
 def check_next(version, version_file_text, go_mod, tags, proxy_list):
     """次の版 version を確かめる（版上げの PR を開く前。下げる PR と、道筋の合わない PR を作らない）。"""
     if parse(version) is None:
@@ -330,9 +350,7 @@ def read_text(path):
 
 def read_optional(path, binary=False):
     """release-gate-inputs.sh は、無いファイルを書かない。無ければ None。"""
-    if not os.path.exists(path):
-        return None
-    return read_bytes(path) if binary else read_text(path)
+    return (read_bytes(path) if binary else read_text(path)) if os.path.exists(path) else None
 
 
 def check(args):
@@ -344,6 +362,10 @@ def check(args):
         on_main=args.on_main == 'true', go_mod=read_optional(args.go_mod, binary=True),
         proxy_list=read_proxy_list(read_text(args.proxy_list)), parents=int(read_text(args.parents)),
     )
+    if args.mode == 'confirm-tag':
+        if not args.expected_tag:
+            raise GateError('--expected-tag is required for --mode confirm-tag')
+        return check_confirm_tag(candidate, args.expected_tag)
     return check_candidate(candidate)
 
 
@@ -354,26 +376,11 @@ def command_latest_tag(args):
     if tag:
         print(tag)
 
-
-def command_read_version(args):
-    print(read_version_text(read_text(args.file)))
-
-
 def command_set_version(args):
     text = version_text(args.version)
     read_version_text(read_text(args.file))   # 今の中身が版のファイルの形であること
     with open(args.file, 'wb') as file:
         file.write(text.encode('ascii'))
-
-
-def command_module_path(args):
-    print(module_path(read_bytes(args.file)))
-
-
-def command_check_next(args):
-    check_next(args.version, read_text(args.file), read_bytes(args.go_mod),
-               remote_tags(read_text(args.remote_tags)), read_proxy_list(read_text(args.proxy_list)))
-
 
 def command_check(args):
     result = check(args)
@@ -381,13 +388,16 @@ def command_check(args):
         tag, state, module = result
         print(f'tag={tag}\nstate={state}\nmodule={module}')
 
-
 COMMANDS = {
     'latest-tag': command_latest_tag,
-    'read-version': command_read_version,
+    'read-version': lambda args: print(read_version_text(read_text(args.file))),
     'set-version': command_set_version,
-    'module-path': command_module_path,
-    'check-next': command_check_next,
+    'module-path': lambda args: print(module_path(read_bytes(args.file))),
+    'check-next': lambda args: check_next(
+        args.version, read_text(args.file), read_bytes(args.go_mod),
+        remote_tags(read_text(args.remote_tags)), read_proxy_list(read_text(args.proxy_list)),
+    ),
+    'resolve-tag': lambda args: print(resolve_tag(args.tag, remote_tags(read_text(args.remote_tags)))),
     'check': command_check,
 }
 
@@ -396,27 +406,28 @@ def main(argv):
     parser = argparse.ArgumentParser(prog='release-gate.py')
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('latest-tag')
-    reader = commands.add_parser('read-version')
-    reader.add_argument('--file', default=VERSION_FILE)
+    commands.add_parser('read-version').add_argument('--file', default=VERSION_FILE)
     setter = commands.add_parser('set-version')
     setter.add_argument('version')
     setter.add_argument('--file', default=VERSION_FILE)
-    module = commands.add_parser('module-path')
-    module.add_argument('--file', default=GO_MOD)
+    commands.add_parser('module-path').add_argument('--file', default=GO_MOD)
     following = commands.add_parser('check-next')
     following.add_argument('version')
     following.add_argument('--file', default=VERSION_FILE)
     following.add_argument('--go-mod', default=GO_MOD)
-    following.add_argument('--remote-tags', required=True)
-    following.add_argument('--proxy-list', required=True)
+    for flag in ('--remote-tags', '--proxy-list'):
+        following.add_argument(flag, required=True)
+    resolver = commands.add_parser('resolve-tag')
+    resolver.add_argument('tag')
+    resolver.add_argument('--remote-tags', required=True)
     gate = commands.add_parser('check')
-    gate.add_argument('--mode', choices=('tag',), required=True)
+    gate.add_argument('--mode', choices=('tag', 'confirm-tag'), required=True)
+    gate.add_argument('--expected-tag')
     for name in ('repository', 'sha', 'parents', 'parent-version', 'version-file', 'changed-files', 'pulls',
                  'remote-tags', 'go-mod', 'proxy-list'):
         gate.add_argument('--' + name, required=True)
     gate.add_argument('--on-main', choices=('true', 'false'), required=True)
     args = parser.parse_args(argv[1:])
-
     try:
         COMMANDS[args.command](args)
     except GateError as error:

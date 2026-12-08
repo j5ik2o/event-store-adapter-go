@@ -89,7 +89,7 @@ class ReleaseWorkflowShapeTest(unittest.TestCase):
     def test_the_tag_is_pushed_with_the_job_token(self):
         push = step(RELEASE, 'tag', 'Push the release tag')
         self.assertIn('PUSH_TOKEN: ${{ github.token }}', push)
-        self.assertIn("steps.trigger.outputs.state == 'new' && env.PUSH_RELEASE_TAG == 'true'", push)
+        self.assertIn("github.event_name == 'push' && steps.trigger.outputs.state == 'new' && env.PUSH_RELEASE_TAG == 'true'", push)
         self.assertIn('git ls-remote origin "refs/tags/${RELEASE_TAG}^{}"', push)
 
     def test_the_state_is_empty_when_tags_are_not_pushed(self):
@@ -103,13 +103,19 @@ class ReleaseWorkflowShapeTest(unittest.TestCase):
 
     def test_the_tag_job_triggers(self):
         tag = job(RELEASE, 'tag')
-        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", tag)
-        self.assertIn("github.repository == 'j5ik2o/event-store-adapter-go'", tag)
+        self.assertIn(
+            "if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.confirm_tag != ''))"
+            " && github.ref == 'refs/heads/main' && github.repository == 'j5ik2o/event-store-adapter-go'",
+            tag,
+        )
         self.assertIn('group: release-tag', tag)
         self.assertIn('cancel-in-progress: false', tag)
         self.assertRegex(triggers(RELEASE), r'paths:\n\s+- version\n')
-        self.assertIn("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'",
-                      job(RELEASE, 'version-pr'))
+        self.assertIn('confirm_tag:', triggers(RELEASE))
+        self.assertIn(
+            "if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm_tag == ''",
+            job(RELEASE, 'version-pr'),
+        )
 
     def test_the_release_follows_the_confirmation(self):
         """I5：確認の前に GitHub のリリースを作らない。タグは needs.tag.outputs.tag から取る。"""
@@ -139,6 +145,7 @@ class ReleaseWorkflowShapeTest(unittest.TestCase):
     def test_the_confirmation(self):
         confirm = job(RELEASE, 'confirm')
         self.assertIn('needs: tag', confirm)
+        self.assertIn('RELEASE_SHA: ${{ needs.tag.outputs.sha }}', confirm)
         self.assertIn('MODULE: ${{ needs.tag.outputs.module }}', confirm)
         self.assertIn('--interval 300 --attempts 8 --deadline 2520', confirm)
         minutes = int(re.search(r'timeout-minutes: ([0-9]+)', confirm).group(1))

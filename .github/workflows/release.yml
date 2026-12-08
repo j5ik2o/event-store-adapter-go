@@ -1,8 +1,10 @@
 name: Release
 # 版上げは main へ直接 push しない（main は保護されている。GH006）。設計 R7 v2。
-#   version-pr     : workflow_dispatch。枝 release/vX.Y.Z に version の1行だけのコミットを作り、PR を開く。
+#   version-pr     : workflow_dispatch（confirm_tag が空のとき）。枝 release/vX.Y.Z に version の1行だけのコミットを作り、PR を開く。
 #   tag            : その PR を squash でマージした main への push（paths: version）。関門を通ったときだけタグを打つ。
 #                    go ではタグの push が公開になる（proxy.golang.org がタグを拾う）。公開のジョブは無い。
+#                    workflow_dispatch で confirm_tag（vX.Y.Z）を渡したときは、既存のタグを関門で検証し、
+#                    タグを push せず confirm と github-release だけを流す（30日経過後の回復経路、#502）。
 #   confirm        : タグの後、プロキシが版を出す（.info の Origin.Hash が打ったコミット）までと、@v/list に出るまで待つ。
 #   github-release : confirm が通った版にだけ GitHub のリリースを作る。
 # タグは GITHUB_TOKEN で push する。GITHUB_TOKEN のタグはほかのワークフローを起こさないが、go にはタグで起きる
@@ -36,6 +38,11 @@ on:
         type: boolean
         required: true
         default: false
+      confirm_tag:
+        description: Existing release tag (vX.Y.Z) to confirm and create a GitHub release for without pushing a tag
+        type: string
+        required: false
+        default: ''
 permissions: {}
 # タグのジョブがタグを push するかどうか。公開を止めるときは 'false' にする PR をマージする。
 # 'false' の間、タグのジョブは打つはずのタグを job summary に書いて終わり、confirm と github-release は動かない。
@@ -44,7 +51,7 @@ env:
 jobs:
   version-pr:
     name: Open the version pull request
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm_tag == ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -258,7 +265,7 @@ jobs:
           gh workflow run review-thread-resolution.yml --repo "$GITHUB_REPOSITORY" --ref main -f pr_number="$PR_NUMBER"
   tag:
     name: Tag the merged version
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'j5ik2o/event-store-adapter-go'
+    if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.confirm_tag != '')) && github.ref == 'refs/heads/main' && github.repository == 'j5ik2o/event-store-adapter-go'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -270,6 +277,7 @@ jobs:
       pull-requests: read
     outputs:
       tag: ${{ steps.trigger.outputs.tag }}
+      sha: ${{ steps.trigger.outputs.sha }}
       state: ${{ steps.state.outputs.state }}
       module: ${{ steps.trigger.outputs.module }}
     steps:
@@ -281,12 +289,24 @@ jobs:
         id: trigger
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          CONFIRM_TAG: ${{ inputs.confirm_tag }}
+          PUSH_SHA: ${{ github.sha }}
         run: |
           set -o pipefail
           GATE="${RUNNER_TEMP}/release-gate"
+          mkdir -p "$GATE"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            git ls-remote --tags origin > "${GATE}/remote-tags"
+            RELEASE_SHA=$(python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py resolve-tag \
+              --remote-tags "${GATE}/remote-tags" -- "$CONFIRM_TAG")
+            GATE_ARGS=(--mode confirm-tag --expected-tag="$CONFIRM_TAG")
+          else
+            RELEASE_SHA="$PUSH_SHA"
+            GATE_ARGS=(--mode tag)
+          fi
           bash "${GITHUB_WORKSPACE}"/.github/release-gate-inputs.sh "$RELEASE_SHA" "$GATE"
-          RESULT=$(python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py check --mode tag \
+          RESULT=$(python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py check "${GATE_ARGS[@]}" \
             --repository "$GITHUB_REPOSITORY" --sha "$RELEASE_SHA" --on-main "$(cat "${GATE}/on-main")" \
             --parents "${GATE}/parents" \
             --parent-version "${GATE}/parent-version" --version-file "${GATE}/version" \
@@ -294,14 +314,17 @@ jobs:
             --remote-tags "${GATE}/remote-tags" --go-mod "${GATE}/go-mod" --proxy-list "${GATE}/proxy-list")
           echo "$RESULT"
           if [[ -n "$RESULT" ]]; then
-            echo "$RESULT" >> "$GITHUB_OUTPUT"
+            {
+              echo "$RESULT"
+              echo "sha=${RELEASE_SHA}"
+            } >> "$GITHUB_OUTPUT"
           fi
       - name: Report the tag that would be pushed
         id: tag_summary
         if: steps.trigger.outputs.tag != '' && env.PUSH_RELEASE_TAG != 'true'
         env:
           RELEASE_TAG: ${{ steps.trigger.outputs.tag }}
-          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_SHA: ${{ steps.trigger.outputs.sha }}
         run: |
           {
             echo "## Release tag not pushed"
@@ -313,10 +336,10 @@ jobs:
       # タグの push が公開（proxy.golang.org）。push が失敗しても、リモートのタグが同じコミットを指していれば成功とみなす
       - name: Push the release tag
         id: release_tag
-        if: steps.trigger.outputs.state == 'new' && env.PUSH_RELEASE_TAG == 'true'
+        if: github.event_name == 'push' && steps.trigger.outputs.state == 'new' && env.PUSH_RELEASE_TAG == 'true'
         env:
           RELEASE_TAG: ${{ steps.trigger.outputs.tag }}
-          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_SHA: ${{ steps.trigger.outputs.sha }}
           PUSH_TOKEN: ${{ github.token }}
           SERVER_URL: ${{ github.server_url }}
         run: |
@@ -361,7 +384,7 @@ jobs:
         id: confirm
         env:
           RELEASE_TAG: ${{ needs.tag.outputs.tag }}
-          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_SHA: ${{ needs.tag.outputs.sha }}
           MODULE: ${{ needs.tag.outputs.module }}
         run: |
           python3 "${GITHUB_WORKSPACE}"/.github/go-proxy.py confirm --module "$MODULE" --version "$RELEASE_TAG" \

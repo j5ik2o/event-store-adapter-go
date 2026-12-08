@@ -382,9 +382,10 @@ def job_needs(workflow, job_name):
     return [name.strip() for name in match.group(1).strip('[]').split(',')]
 
 
-def job_condition(expression, needs, context=None):
+def job_condition(expression, needs, context=None, inputs=None):
     """ジョブの if:。状態の関数が無ければ、needs のジョブがすべて success のときだけ。"""
     context = context or {}
+    inputs = inputs or {}
 
     def lookup(name):
         if name in ('always()', 'cancelled()'):
@@ -398,6 +399,8 @@ def job_condition(expression, needs, context=None):
             return lookup_nested(needs, parts[1], 'result')
         if parts[0] == 'needs' and len(parts) == 4 and parts[2] == 'outputs':
             return lookup_nested(needs, parts[1], 'outputs', parts[3])
+        if parts[0] == 'inputs' and len(parts) == 2:
+            return inputs.get(parts[1], '')
         if parts[0] == 'github' and len(parts) == 2 and parts[1] in context:
             return context[parts[1]]
         raise UnknownExpression(f'job if: reference not modelled: {name}')

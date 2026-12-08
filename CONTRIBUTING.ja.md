@@ -52,7 +52,7 @@ CI（`.github/workflows/ci.yml`）は次を実行します。変更提案を出�
 ## 変更とリリース
 
 - 変更提案は `main` に向けて出します。`CI Success` ジョブは、`lint`、`test`、`release-checks`、`release-model`、`conformance`、`aislop` のすべての成功を要求します。
-- `main` は保護されているので、リリースは版上げの変更提案を通して行います。`Release` ワークフロー（`.github/workflows/release.yml`、`main` での `workflow_dispatch`）で始めます。入力は `level`（`auto`、`patch`、`minor`、`major`）、`version`（ちょうどの `X.Y.Z`。指定すると `level` は使いません）、`rehearsal`（題に「rehearsal, do not merge」と付けた下書きの変更提案を開きます）です。`version` を手で編集しないでください。
+- `main` は保護されているので、リリースは版上げの変更提案を通して行います。`Release` ワークフロー（`.github/workflows/release.yml`、`main` での `workflow_dispatch`）で始めます。入力は `level`（`auto`、`patch`、`minor`、`major`）、`version`（ちょうどの `X.Y.Z`。指定すると `level` は使いません）、`rehearsal`（題に「rehearsal, do not merge」と付けた下書きの変更提案を開きます）、`confirm_tag`（既存の正式版タグ `vX.Y.Z`。指定すると `version-pr` を飛ばし、タグを push せずに関門検証のうえ `confirm` と `github-release` だけを流します）です。`version` を手で編集しないでください。
   1. `version-pr` ジョブが次の版を確かめ（`version`、最大の正式版のタグ、Go のモジュールのプロキシの一覧の最大の版より大きく、major が `go.mod` のモジュールの道筋と合う）、`version` だけを変える変更提案を `release/vX.Y.Z` から開きます。
   2. リリースしてよいときに、その変更提案を（squash で）マージします。やめるときは、閉じて枝を消します。
   3. `tag` ジョブが、マージしたコミットをリリースの関門（`.github/release-gate.py`）にかけ、タグ `vX.Y.Z` を push します。**タグの push が公開です**。Go のモジュールのプロキシは、このリポジトリのどのタグも配ります。
@@ -61,7 +61,7 @@ CI（`.github/workflows/ci.yml`）は次を実行します。変更提案を出�
 - **`v*` のタグを手で作らない、動かさない、消さないでください。** 手で push したタグは、関門を通らずに公開されます。消したタグは、プロキシが一度見た版なら、同じ版で打ち直せません。
 - `confirm` が時間切れで失敗したら（プロキシが遅かったら）、その実行の **Re-run failed jobs** で流し直します。`tag` ジョブは成功しているので再実行されず、タグを二度 push しません。`confirm` と `github-release` が動きます。全部のジョブの再実行でも安全です。関門は、タグがすでにそのコミットを指していることを見て、`confirm` に進みます。`tag` ジョブがタグの push のあとで失敗したときも、同じように再実行します。`release-tag` の concurrency で待っている `tag` ジョブは、新しいジョブが来ると取り消されます。取り消された実行を再実行してください。その間により大きい版が打たれていれば、関門は古い版を拒否し、その版はリリースされません（大きい版のリリースがその変更を含みます）。
 - プロキシが `Origin.Hash` の無い版、または別のコミットの版を配って `confirm` が失敗したら、止めて、プロキシ（`https://proxy.golang.org/<module>/@v/vX.Y.Z.info`）を手で確かめてください。GitHub Release は作らないでください。
-- GitHub の再実行は 30 日までです。過ぎたら、`https://proxy.golang.org/<module>/@v/vX.Y.Z.info`（`Version` が `vX.Y.Z` で、`Origin.Hash` がタグのコミット。`confirm` と同じ）と、`@v/list` に `vX.Y.Z` の行があることを手で確かめてから、`gh release create vX.Y.Z --verify-tag --latest=false` でリリースを作り、公開済みの `vX.Y.Z` のリリースのうち最大の版を `gh release edit <そのタグ> --latest` で latest にします（より新しいリリースがすでに latest のことがあります）。これをワークフローにする件は [#502](https://github.com/j5ik2o/event-store-adapter-go/issues/502) で扱います。
+- GitHub の再実行は 30 日までです。過ぎたら、`Release` ワークフロー（`main` での `workflow_dispatch`）を `confirm_tag=vX.Y.Z` で起動します。`vX.Y.Z` が `origin` に存在し、`main` 上の版上げ変更提案の squash コミットを指すことを関門で検証し、タグの新規 push は一切行わずに、そのタグのコミットに対して `confirm` を流し、通過したあとに冪等に GitHub Release を作成して最大の公開済み `vX.Y.Z` リリースを latest にします。
 - リリースを止めるときは、`release.yml` の `PUSH_RELEASE_TAG` を `'false'` にする変更提案をマージします。`'false'` の間、`tag` ジョブは打つはずのタグを job summary に書き、何も push しません。
 - 新しい major はモジュールの道筋を変えます。先に `go.mod`（たとえば `/v6`）とすべての import を変える変更提案を、`version` を変えずにマージし、そのあとで `Release` ワークフローを `level=major` か `version=6.0.0` で起動します。
 - `level=auto` のときは、Conventional Commits の件名から上げ幅を決めます。`feat` と `revert` は minor、型の後ろの `!` または `BREAKING CHANGE:` または `BREAKING-CHANGE:` のフッターは major、それ以外は patch です（`.github/semver-level.py`）。
