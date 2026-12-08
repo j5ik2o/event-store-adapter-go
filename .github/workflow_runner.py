@@ -26,11 +26,8 @@ TOKEN = re.compile(
     r"|(?P<ref>[A-Za-z_][A-Za-z0-9_.-]*(?:\(\))?))"
 )
 DECIMAL = re.compile(r'[+-]?(?:Infinity|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)')
-RADIX = {
-    '0x': (re.compile(r'0[xX][0-9a-fA-F]+'), 16),
-    '0o': (re.compile(r'0[oO][0-7]+'), 8),
-    '0b': (re.compile(r'0[bB][01]+'), 2),
-}
+RADIX = {'0x': (re.compile(r'0[xX][0-9a-fA-F]+'), 16), '0o': (re.compile(r'0[oO][0-7]+'), 8),
+         '0b': (re.compile(r'0[bB][01]+'), 2)}
 LOOPBACK = '127.0.0.1,localhost'
 
 
@@ -101,21 +98,21 @@ def parse_step(text):
 
     run = re.search(r'\n        run: \|\n((?:          [^\n]*\n?|\n)+)', text + '\n')
     single = scalar('run')
-    body = (
-        '\n'.join(line[10:] for line in run.group(1).rstrip('\n').split('\n'))
-        if run
-        else (single if single and single != '|' else None)
-    )
-    return {
-        'name': scalar('name'),
-        'id': scalar('id'),
-        'if': scalar('if'),
-        'uses': scalar('uses'),
-        'env': mapping('env'),
-        'with': mapping('with'),
-        'run': body,
-        'text': text,
-    }
+    body = ('\n'.join(line[10:] for line in run.group(1).rstrip('\n').split('\n')) if run
+            else (single if single and single != '|' else None))
+    if scalar('continue-on-error') is not None:
+        raise UnknownExpression('continue-on-error is not modelled')
+    return {'name': scalar('name'), 'id': scalar('id'), 'if': scalar('if'), 'uses': scalar('uses'),
+            'env': mapping('env'), 'with': mapping('with'), 'run': body, 'text': text}
+
+
+def checkout_fetch_depth(workflow, job_name):
+    """ジョブの actions/checkout@ が指定する fetch-depth（未指定なら GitHub Actions 既定の 1）。"""
+    for item in job_steps(workflow, job_name):
+        action = item['uses'] or ''
+        if action.startswith('actions/checkout@'):
+            return int(item['with'].get('fetch-depth', '1'))
+    return 1
 
 
 def job_steps(workflow, job_name):
@@ -251,8 +248,10 @@ def lookup_nested(mapping, *keys):
 
 
 class Runner:
+    DEFAULT_STEP_TIMEOUT = 30
+
     def __init__(self, workflow, workspace, temp, context, environment, secrets=None, inputs=None, needs=None,
-                 step_env=None):
+                 step_env=None, step_timeout=DEFAULT_STEP_TIMEOUT):
         self.workflow = workflow
         self.workspace = Path(workspace)
         self.temp = Path(temp)
@@ -262,6 +261,7 @@ class Runner:
         self.inputs = inputs or {}
         self.needs = needs or {}
         self.step_env = step_env or {}
+        self.step_timeout = step_timeout
         self.step_outputs = {}
         self.env = {}
 
@@ -329,31 +329,23 @@ class Runner:
             if item['uses']:
                 error, produced = self.uses(item, used)
                 self.step_outputs[step_id] = produced
-                results.append(
-                    StepResult(
-                        step_id, item['name'], 'failure' if error else 'success',
-                        stderr=error or '', secrets=frozenset(used),
-                    )
-                )
+                results.append(StepResult(step_id, item['name'], 'failure' if error else 'success',
+                                          stderr=error or '', secrets=frozenset(used)))
                 failed = failed or bool(error)
                 continue
-            env = {
-                **self.environment,
-                **self.env,
-                **{key: self.expand(value, used) for key, value in item['env'].items()},
-            }
+            env = {**self.environment, **self.env,
+                   **{key: self.expand(value, used) for key, value in item['env'].items()}}
             output = self.temp / f'output-{job_name}-{number}'
             output.write_text('')
             script = self.temp / f'step-{job_name}-{number}.sh'
             script.write_text(item['run'] + '\n')
             env.update(GITHUB_OUTPUT=str(output), **self.step_env.get(step_id, {}))
-            process = subprocess.run(
-                ['bash', '-e', str(script)],
-                cwd=self.workspace,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
+            try:
+                process = subprocess.run(['bash', '-e', str(script)], cwd=self.workspace, env=env,
+                                         capture_output=True, text=True, timeout=self.step_timeout)
+            except subprocess.TimeoutExpired as error:
+                label = step_id or item['name'] or f'step-{number}'
+                raise AssertionError(f'step timed out after {self.step_timeout}s: job={job_name} step={label}') from error
             self.step_outputs[step_id] = outputs(output)
             outcome = 'success' if process.returncode == 0 else 'failure'
             results.append(StepResult(step_id, item['name'], outcome, process.stdout, process.stderr, frozenset(used)))
@@ -361,11 +353,8 @@ class Runner:
         job_outputs = {}
         if '\n    outputs:\n' in body:
             block = body.split('\n    outputs:\n', 1)[1]
-            for key, value in re.findall(
-                r'^      ([a-z_0-9]+): ([^\n]*)$',
-                block.split('\n    steps:', 1)[0],
-                re.MULTILINE,
-            ):
+            for key, value in re.findall(r'^      ([a-z_0-9]+): ([^\n]*)$', block.split('\n    steps:', 1)[0],
+                                         re.MULTILINE):
                 job_outputs[key] = self.expand(value, set())
         return JobResult(results, job_outputs)
 
@@ -373,21 +362,11 @@ class Runner:
 def default_environment(workspace, temp, repository, path, home):
     """ランナーが手順に渡す環境変数（試験で要るものだけ）。"""
     return {
-        'PATH': path,
-        'HOME': str(home),
-        'CI': 'true',
-        'GITHUB_ACTIONS': 'true',
-        'GITHUB_WORKSPACE': str(workspace),
-        'RUNNER_TEMP': str(temp),
-        'GITHUB_REPOSITORY': repository,
-        'GITHUB_RUN_ID': '1',
-        'GITHUB_RUN_ATTEMPT': '1',
-        'GITHUB_STEP_SUMMARY': str(Path(temp) / 'summary.md'),
-        'LANG': os.environ.get('LANG', 'C.UTF-8'),
-        'GIT_CONFIG_GLOBAL': str(Path(home) / '.gitconfig'),
-        'GIT_CONFIG_SYSTEM': os.devnull,
-        'no_proxy': LOOPBACK,
-        'NO_PROXY': LOOPBACK,
+        'PATH': path, 'HOME': str(home), 'CI': 'true', 'GITHUB_ACTIONS': 'true',
+        'GITHUB_WORKSPACE': str(workspace), 'RUNNER_TEMP': str(temp), 'GITHUB_REPOSITORY': repository,
+        'GITHUB_RUN_ID': '1', 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_STEP_SUMMARY': str(Path(temp) / 'summary.md'),
+        'LANG': os.environ.get('LANG', 'C.UTF-8'), 'GIT_CONFIG_GLOBAL': str(Path(home) / '.gitconfig'),
+        'GIT_CONFIG_SYSTEM': os.devnull, 'no_proxy': LOOPBACK, 'NO_PROXY': LOOPBACK,
     }
 
 

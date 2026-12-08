@@ -7,8 +7,10 @@
   後続の confirm や github-release が動かず止まること。
 - ワークフローの出力受け渡し・if 条件・環境変数名を壊すと試験が失敗すること。
 """
+import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,7 +24,15 @@ GITHUB = Path(__file__).resolve().parent
 if str(GITHUB) not in sys.path:
     sys.path.insert(0, str(GITHUB))
 
-from workflow_runner import Runner, default_environment, job_condition, job_if, job_needs
+from workflow_runner import (
+    Runner,
+    UnknownExpression,
+    checkout_fetch_depth,
+    default_environment,
+    job_condition,
+    job_if,
+    job_needs,
+)
 
 WORKFLOWS = GITHUB / 'workflows'
 RELEASE = (WORKFLOWS / 'release.yml').read_text()
@@ -37,6 +47,18 @@ def fake_token(*parts):
     return '-'.join(parts)
 
 
+def with_push_release_tag(workflow, value):
+    """PUSH_RELEASE_TAG を明示的に固定し、置換箇所がちょうど1か所であることを検証する。"""
+    updated, count = re.subn(
+        r"(?m)^  PUSH_RELEASE_TAG: '(?:true|false)'$",
+        f"  PUSH_RELEASE_TAG: '{value}'",
+        workflow,
+    )
+    if count != 1:
+        raise AssertionError(f'expected exactly 1 PUSH_RELEASE_TAG entry, found {count}')
+    return updated
+
+
 def git(cwd, *args):
     env = {
         **os.environ,
@@ -44,6 +66,8 @@ def git(cwd, *args):
         'GIT_AUTHOR_EMAIL': 'test@example.com',
         'GIT_COMMITTER_NAME': 'Test User',
         'GIT_COMMITTER_EMAIL': 'test@example.com',
+        'GIT_CONFIG_GLOBAL': os.devnull,
+        'GIT_CONFIG_SYSTEM': os.devnull,
     }
     return subprocess.run(
         [REAL_GIT, *args],
@@ -265,11 +289,19 @@ FAKE_GIT = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys
 REAL_GIT = None
 args = sys.argv[1:]
+expected_key = os.environ.get('FAKE_EXPECTED_AUTH_KEY', '')
+expected_value = os.environ.get('FAKE_EXPECTED_AUTH_VALUE', '')
+auth_matches = (
+    bool(expected_key)
+    and bool(expected_value)
+    and os.environ.get('GIT_CONFIG_KEY_0', '') == expected_key
+    and os.environ.get('GIT_CONFIG_VALUE_0', '') == expected_value
+)
 with open(os.environ['FAKE_LOG'], 'a') as log:
     log.write(json.dumps({
         'tool': 'git',
         'args': args,
-        'has_auth_header': os.environ.get('GIT_CONFIG_VALUE_0', '').startswith('AUTHORIZATION: basic '),
+        'auth_header_matches': auth_matches,
     }) + '\n')
 if args[:1] == ['push']:
     if os.environ.get('FAKE_GIT_PUSH_RACE'):
@@ -335,21 +367,33 @@ class ReleaseFixture:
         self.sha = sha
         return sha
 
-    def run_job(self, workflow, name, needs, sha, context_overrides=None, step_env=None):
+    def run_job(self, workflow, name, needs, sha, context_overrides=None, step_env=None,
+                step_timeout=Runner.DEFAULT_STEP_TIMEOUT):
         self.count += 1
         workspace = self.base / f'job-{self.count}-{name}'
-        git(self.base, 'clone', '-q', str(self.history.origin), str(workspace))
-        git(workspace, 'checkout', '-q', '--detach', sha)
+        depth = checkout_fetch_depth(workflow, name)
+        if depth == 0:
+            git(self.base, 'clone', '-q', str(self.history.origin), str(workspace))
+            git(workspace, 'checkout', '-q', '--detach', sha)
+        else:
+            workspace.mkdir()
+            git(workspace, 'init', '-q')
+            git(workspace, 'remote', 'add', 'origin', str(self.history.origin))
+            git(workspace, 'fetch', '-q', '--depth', str(depth), '--no-tags', 'origin', sha)
+            git(workspace, 'checkout', '-q', '--detach', 'FETCH_HEAD')
         temp = self.base / f'temp-{self.count}'
         temp.mkdir()
         home = self.base / f'home-{self.count}'
         home.mkdir()
         path = os.pathsep.join([str(self.bin), str(Path(sys.executable).parent), os.environ['PATH']])
         environment = default_environment(workspace, temp, REPOSITORY, path, home)
+        encoded = base64.b64encode(f'x-access-token:{self.token}'.encode('utf-8')).decode('ascii')
         environment.update(
             FAKE_LOG=str(self.log),
             FAKE_PULLS=str(self.pulls),
             FAKE_RELEASES=str(self.releases),
+            FAKE_EXPECTED_AUTH_KEY='http.https://github.com/.extraheader',
+            FAKE_EXPECTED_AUTH_VALUE=f'AUTHORIZATION: basic {encoded}',
             GO_PROXY_URL=self.proxy.url,
             PULLS_RETRY_SECONDS='0',
         )
@@ -362,12 +406,17 @@ class ReleaseFixture:
             'server_url': 'https://github.com',
             **(context_overrides or {}),
         }
-        runner = Runner(workflow, workspace, temp, context, environment, needs=needs, step_env=step_env)
+        runner = Runner(
+            workflow, workspace, temp, context, environment,
+            needs=needs, step_env=step_env, step_timeout=step_timeout,
+        )
         result = runner.run(name)
         result.temp = temp
         return result
 
-    def release(self, workflow=RELEASE, sha=None, context_overrides=None, step_env=None, start=None, needs=None):
+    def release(self, workflow=None, sha=None, context_overrides=None, step_env=None, start=None, needs=None,
+                step_timeout=Runner.DEFAULT_STEP_TIMEOUT):
+        workflow = with_push_release_tag(RELEASE, 'true') if workflow is None else workflow
         sha = sha or self.sha
         results, needs = {}, dict(needs or {})
         context = {
@@ -390,6 +439,7 @@ class ReleaseFixture:
                 workflow, name, deps, sha,
                 context_overrides=context_overrides,
                 step_env=(step_env or {}).get(name),
+                step_timeout=step_timeout,
             )
             results[name] = result
             needs[name] = {'result': 'success' if result.succeeded else 'failure', 'outputs': result.outputs}
@@ -433,7 +483,7 @@ class ReleaseWorkflowRunTest(unittest.TestCase):
 
         pushes = self.fixture.git_calls('push', 'origin', 'refs/tags/v5.2.0')
         self.assertEqual(len(pushes), 1)
-        self.assertTrue(pushes[0]['has_auth_header'])
+        self.assertTrue(pushes[0]['auth_header_matches'])
 
         confirm = results['confirm']
         self.assertTrue(confirm.succeeded, [s.stdout + s.stderr for s in confirm.steps])
@@ -523,7 +573,7 @@ class ReleaseWorkflowRunTest(unittest.TestCase):
 
     def test_push_release_tag_false_stops_before_push_confirm_and_github_release(self):
         self.fixture.prepare_release('5.2.0')
-        disabled = RELEASE.replace("PUSH_RELEASE_TAG: 'true'", "PUSH_RELEASE_TAG: 'false'", 1)
+        disabled = with_push_release_tag(RELEASE, 'false')
         results = self.fixture.release(workflow=disabled)
 
         tag = results['tag']
@@ -642,12 +692,67 @@ class ReleaseWorkflowRunTest(unittest.TestCase):
                 fixture = ReleaseFixture()
                 self.addCleanup(fixture.close)
                 fixture.prepare_release('5.2.0')
-                mutated = RELEASE.replace(before, after, 1)
-                self.assertNotEqual(mutated, RELEASE)
+                base = with_push_release_tag(RELEASE, 'true')
+                mutated = base.replace(before, after, 1)
+                self.assertNotEqual(mutated, base)
                 results = fixture.release(workflow=mutated)
                 self.assertTrue(results['tag'].succeeded)
                 self.assertEqual(results['confirm'].outcome('confirm'), 'failure')
                 self.assertIsNone(results['github-release'])
+
+    def test_continue_on_error_is_rejected_as_unmodelled(self):
+        self.fixture.prepare_release('5.2.0')
+        base = with_push_release_tag(RELEASE, 'true')
+        mutated = base.replace(
+            '        id: confirm\n',
+            '        id: confirm\n        continue-on-error: true\n',
+            1,
+        )
+        self.assertNotEqual(mutated, base)
+        with self.assertRaises(UnknownExpression):
+            self.fixture.release(workflow=mutated)
+
+    def test_shallow_checkout_in_github_release_is_caught(self):
+        sha = self.fixture.prepare_release('5.2.0', push_tag=True)
+        base = with_push_release_tag(RELEASE, 'true')
+        marker = '  github-release:\n'
+        head, tail = base.split(marker, 1)
+        mutated_tail = tail.replace('          fetch-depth: 0\n', '', 1)
+        self.assertNotEqual(mutated_tail, tail)
+        mutated = head + marker + mutated_tail
+        results = self.fixture.release(
+            workflow=mutated,
+            sha=sha,
+            start='github-release',
+            needs={
+                'tag': {'result': 'success', 'outputs': {'tag': 'v5.2.0', 'state': 'exists', 'module': MODULE}},
+                'confirm': {'result': 'success', 'outputs': {}},
+            },
+        )
+        self.assertEqual(results['github-release'].outcome('github_release'), 'failure')
+
+    def test_broken_push_token_variable_fails_auth_header_check(self):
+        self.fixture.prepare_release('5.2.0')
+        base = with_push_release_tag(RELEASE, 'true')
+        marker = '      - name: Push the release tag\n'
+        head, tail = base.split(marker, 1)
+        mutated_tail = tail.replace('"$PUSH_TOKEN"', '"$PUSH_TOKN"', 1)
+        self.assertNotEqual(mutated_tail, tail)
+        self.fixture.release(workflow=head + marker + mutated_tail)
+        pushes = self.fixture.git_calls('push', 'origin', 'refs/tags/v5.2.0')
+        self.assertEqual(len(pushes), 1)
+        self.assertFalse(pushes[0]['auth_header_matches'])
+
+    def test_step_timeout_fails_with_job_and_step_id(self):
+        sha = self.fixture.prepare_release('5.2.0', push_tag=True)
+        self.fixture.proxy.info_overrides['v5.2.0'] = (404, b'not found')
+        with self.assertRaisesRegex(AssertionError, r'job=confirm step=confirm'):
+            self.fixture.release(
+                sha=sha,
+                start='confirm',
+                needs={'tag': {'result': 'success', 'outputs': {'tag': 'v5.2.0', 'state': 'exists', 'module': MODULE}}},
+                step_timeout=0.5,
+            )
 
 
 if __name__ == '__main__':
