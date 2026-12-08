@@ -19,6 +19,8 @@
 
 [共通契約 v5](https://github.com/j5ik2o/event-store-adapter/blob/main/docs/spec/README.md) に従います。メジャーの番号 5 は、共通契約の版と同じです。
 
+共通契約の L-1（[8.1 非同期の操作の入口](https://github.com/j5ik2o/event-store-adapter/blob/main/docs/spec/core-contract.ja.md#81-非同期の操作の入口)）は、このライブラリには当たりません。L-1 は、非同期の操作を提供する実装にだけかかります。このライブラリの操作はすべて `context.Context` を受け取る同期のメソッドで、Future、Promise、channel の API はありません。操作を並行に実行するかどうかは、呼び出し側が goroutine などで選びます。
+
 他の言語のための実装:
 
 - [for Java](https://github.com/j5ik2o/event-store-adapter-java)

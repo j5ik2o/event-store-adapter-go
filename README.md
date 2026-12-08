@@ -17,6 +17,8 @@ This library provides a synchronous event store for CQRS/Event Sourcing with Mem
 
 This library follows [common contract v5](https://github.com/j5ik2o/event-store-adapter/blob/main/docs/spec/README.md); its major version 5 matches the contract revision.
 
+Rule L-1 of the common contract ([8.1 Entry points of asynchronous operations](https://github.com/j5ik2o/event-store-adapter/blob/main/docs/spec/core-contract.md#81-entry-points-of-asynchronous-operations)) does not apply to this library. L-1 covers only implementations that provide asynchronous operations. Every operation here is a synchronous method that takes a `context.Context`, and the library has no Future, Promise or channel API. The caller chooses whether to run an operation concurrently, for example in a goroutine.
+
 Other implementations:
 
 - [for Java](https://github.com/j5ik2o/event-store-adapter-java)
