@@ -7,7 +7,6 @@
     "security"
   ],
   "missingToolsAllowed": {
-    "ruff": "Python のリンタで、この Go リポジトリの開発環境と CI には導入していない。format と lint エンジンは ruff 無しでも動作する。",
     "golangci-lint": "Go の複合リンタで、この環境と CI には導入していない（lint ジョブは make vet と staticcheck を使う）。lint エンジンは golangci-lint 無しでも動作する。"
   },
   "accepted": [
@@ -144,12 +143,6 @@
           "rule": "ai-slop/narrative-comment",
           "file": "bigtable/persist_event.go",
           "message": "Narrative comment block (phase/section header)"
-        },
-        {
-          "engine": "ai-slop",
-          "rule": "ai-slop/narrative-comment",
-          "file": "internal/conformance/doc.go",
-          "message": "Narrative comment block (justification prose)"
         }
       ]
     }

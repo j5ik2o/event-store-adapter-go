@@ -167,7 +167,7 @@ class ReleaseWorkflowShapeTest(unittest.TestCase):
         self.assertNotRegex(before_tag, r'\.info\b|@v/\S*\.(mod|zip)\b|go-proxy\.py"? confirm|proxy\.golang\.org|curl')
         script = (GITHUB / 'go-proxy.py').read_text()
         listing = script[script.index('def list_versions('):script.index('def confirm(')]
-        self.assertEqual(re.findall(r"proxy_url\([^)]*\)", listing), ["proxy_url(args.module, 'list')"])
+        self.assertEqual(re.findall(r"proxy_url\([^)]*\)", listing), ['proxy_url(args.module, "list")'])
         self.assertIn('go-proxy.py" list', inputs)
         self.assertIn('go-proxy.py list', job(RELEASE, 'version-pr'))
         self.assertNotIn('go-proxy.py', job(RELEASE, 'tag').split('Push the release tag')[1])
