@@ -132,11 +132,35 @@ jobs:
           QUINT: npx --yes @informalsystems/quint@0.32.0
           QUINT_HOME: ${{ runner.temp }}/quint-home
         run: bash .github/quint/run-quint.sh ci
+  quint-mbt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+      - name: Fetch the Quint evaluator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/quint/fetch-evaluator.sh "${RUNNER_TEMP}/quint-home"
+      - name: Vet and staticcheck quint_mbt tests
+        run: |
+          go vet -tags quint_mbt ./internal/quintmbt/...
+          go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -tags quint_mbt ./internal/quintmbt/...
+      - name: Run Quint ITF MBT tests (Memory & SQLite)
+        env:
+          QUINT_CMD: npx --yes @informalsystems/quint@0.32.0
+          QUINT_HOME: ${{ runner.temp }}/quint-home
+        run: go test -tags quint_mbt -race -count=1 -v ./internal/quintmbt/...
   ci-success:
     name: CI Success
     runs-on: ubuntu-latest
     timeout-minutes: 1
-    needs: [lint, test, release-checks, release-model, conformance, aislop]
+    needs: [lint, test, release-checks, release-model, quint-mbt, conformance, aislop]
     if: always()
     steps:
       - name: Check CI results
@@ -145,10 +169,11 @@ jobs:
           TEST_RESULT: ${{ needs.test.result }}
           RELEASE_CHECKS_RESULT: ${{ needs.release-checks.result }}
           RELEASE_MODEL_RESULT: ${{ needs.release-model.result }}
+          QUINT_MBT_RESULT: ${{ needs.quint-mbt.result }}
           CONFORMANCE_RESULT: ${{ needs.conformance.result }}
           AISLOP_RESULT: ${{ needs.aislop.result }}
         run: |
-          if [[ "$LINT_RESULT" != "success" || "$TEST_RESULT" != "success" || "$RELEASE_CHECKS_RESULT" != "success" || "$RELEASE_MODEL_RESULT" != "success" || "$CONFORMANCE_RESULT" != "success" || "$AISLOP_RESULT" != "success" ]]; then
-            echo "CI did not succeed: lint=$LINT_RESULT, test=$TEST_RESULT, release-checks=$RELEASE_CHECKS_RESULT, release-model=$RELEASE_MODEL_RESULT, conformance=$CONFORMANCE_RESULT, aislop=$AISLOP_RESULT"
+          if [[ "$LINT_RESULT" != "success" || "$TEST_RESULT" != "success" || "$RELEASE_CHECKS_RESULT" != "success" || "$RELEASE_MODEL_RESULT" != "success" || "$QUINT_MBT_RESULT" != "success" || "$CONFORMANCE_RESULT" != "success" || "$AISLOP_RESULT" != "success" ]]; then
+            echo "CI did not succeed: lint=$LINT_RESULT, test=$TEST_RESULT, release-checks=$RELEASE_CHECKS_RESULT, release-model=$RELEASE_MODEL_RESULT, quint-mbt=$QUINT_MBT_RESULT, conformance=$CONFORMANCE_RESULT, aislop=$AISLOP_RESULT"
             exit 1
           fi

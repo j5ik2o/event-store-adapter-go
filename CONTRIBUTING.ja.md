@@ -37,7 +37,8 @@ CI（`.github/workflows/ci.yml`）は次を実行します。変更提案を出�
 | `lint` | `python3 tools/conformance/manifest.py verify`、上に挙げた共通ファイルの SHA-256 の照合、`python3 tools/user-docs/check.py`、`make vet`（`go vet ./...`）、`go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...` |
 | `test` | `make test`（`go test -race -v ./...`） |
 | `release-checks` | `pip install -r .github/requirements-release.txt`、`python3 -m unittest discover -s .github -p 'test_*.py' -v`、`python3 .github/release-gate.py module-path` が `go mod edit -json`（`GOTOOLCHAIN=local`）と同じモジュールの道筋を出すことの照合、`go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7` と `actionlint` |
-| `release-model` | `@informalsystems/quint@0.32.0` で `bash .github/quint/run-quint.sh ci`（[.github/quint/README.md](.github/quint/README.md)） |
+| `release-model` | `@informalsystems/quint@0.32.0` で `bash .github/quint/run-quint.sh ci`（`dynamodb_occ_mbt.qnt` の型検査を含む、[.github/quint/README.md](.github/quint/README.md)） |
+| `quint-mbt` | `@informalsystems/quint@0.32.0` で `go vet -tags quint_mbt ./internal/quintmbt/...`、`staticcheck -tags quint_mbt ./internal/quintmbt/...`、`go test -tags quint_mbt -race -count=1 -v ./internal/quintmbt/...`（Quint ITF トレースを Memory・SQLite 実装へ再生し負の対照 3 本を検証） |
 | `conformance` | 環境変数 `CONFORMANCE_REPORT` に報告ファイルのパスを設定して `go test -count=1 -v ./internal/conformance/...`（未設定のときは試験が飛ばされます）。Memory、DynamoDB、SQLite、Spanner、Bigtable の保存先を実行し、`internal/conformance/required.json` が各保存先で成功すべきケースを挙げます。挙げたケースが実行されなければ、ジョブは失敗します |
 | `aislop` | Node.js 24 で `npm ci`、`npm run check:aislop`、`npm run test:aislop`（`scripts/aislop-check-bootstrap.mjs` が `scripts/aislop-check-pin.json` の版と SHA-256 で固定した正本を取得して実行します） |
 
@@ -53,7 +54,7 @@ CI（`.github/workflows/ci.yml`）は次を実行します。変更提案を出�
 
 ## 変更とリリース
 
-- 変更提案は `main` に向けて出します。`CI Success` ジョブは、`lint`、`test`、`release-checks`、`release-model`、`conformance`、`aislop` のすべての成功を要求します。
+- 変更提案は `main` に向けて出します。`CI Success` ジョブは、`lint`、`test`、`release-checks`、`release-model`、`quint-mbt`、`conformance`、`aislop` のすべての成功を要求します。
 - `main` は保護されているので、リリースは版上げの変更提案を通して行います。`Release` ワークフロー（`.github/workflows/release.yml`、`main` での `workflow_dispatch`）で始めます。入力は `level`（`auto`、`patch`、`minor`、`major`）、`version`（ちょうどの `X.Y.Z`。指定すると `level` は使いません）、`rehearsal`（題に「rehearsal, do not merge」と付けた下書きの変更提案を開きます）、`confirm_tag`（既存の正式版タグ `vX.Y.Z`。指定すると `version-pr` を飛ばし、タグを push せずに関門検証のうえ `confirm` と `github-release` だけを流します）です。`version` を手で編集しないでください。
   1. `version-pr` ジョブが次の版を確かめ（`version`、最大の正式版のタグ、Go のモジュールのプロキシの一覧の最大の版より大きく、major が `go.mod` のモジュールの道筋と合う）、`version` だけを変える変更提案を `release/vX.Y.Z` から開きます。
   2. リリースしてよいときに、その変更提案を（squash で）マージします。やめるときは、閉じて枝を消します。
