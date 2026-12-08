@@ -23,6 +23,7 @@ Some files in this repository are copies of shared data, and CI checks them agai
 
 - Go: `go.mod` declares `go 1.26.0` and `toolchain go1.27.3`. CI uses Go 1.27 (`actions/setup-go`).
 - Python 3: CI uses Python 3.15 to run the scripts under `tools/` and the tests under `.github/`. `tools/user-docs/check.py` requires Python 3.10 or later.
+- Node.js: CI uses Node.js 24 (`actions/setup-node`) for the `aislop` and `release-model` jobs.
 - Docker: `make test` runs `./...`, which includes the tests in `internal/dynamodbtest`. They start DynamoDB Local in a container with testcontainers-go. The conformance runner for DynamoDB also uses a DynamoDB Local container. The SQLite tests (`sqlite/` and the SQLite part of the conformance runner) need no container: they use SQLite files in temporary directories and the pure Go driver `modernc.org/sqlite`, so no cgo or emulator is required. The Spanner tests (`spanner/`, `internal/spannertest` and the Spanner part of the conformance runner) start the Cloud Spanner emulator in a container with testcontainers-go. The image is pinned by digest in `internal/spannertest/environment.go`. A test never skips when the emulator does not start: it fails. The Bigtable tests (`bigtable/`, `internal/bigtabletest`, `internal/bigtableenvelope` and the Bigtable part of the conformance runner) start the Cloud Bigtable emulator the same way; the image is pinned by digest in `internal/bigtabletest/environment.go`, and the tests connect to it explicitly (they never set `BIGTABLE_EMULATOR_HOST`).
 - Download the dependencies with `make prepare` (`go mod download`).
 - Install the tools with `make install-tools` (staticcheck and goimports, both `@latest`) or with `bash setup.sh` (staticcheck `@latest`). CI pins staticcheck to `v0.8.2`.
@@ -38,6 +39,7 @@ CI (`.github/workflows/ci.yml`) runs the following. Run the same commands locall
 | `release-checks` | `pip install -r .github/requirements-release.txt`, `python3 -m unittest discover -s .github -p 'test_*.py' -v`, a check that `python3 .github/release-gate.py module-path` prints the same module path as `go mod edit -json` (with `GOTOOLCHAIN=local`), `go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7` and `actionlint` |
 | `release-model` | `bash .github/quint/run-quint.sh ci` with `@informalsystems/quint@0.32.0` (see [.github/quint/README.md](.github/quint/README.md)) |
 | `conformance` | `go test -count=1 -v ./internal/conformance/...` with the environment variable `CONFORMANCE_REPORT` set to the path of the report file (the test is skipped when it is not set). It runs the Memory, DynamoDB, SQLite, Spanner and Bigtable storages; `internal/conformance/required.json` lists the cases each storage must pass, and a listed case that is not executed fails the job |
+| `aislop` | `npm ci`, `npm run check:aislop`, `npm run test:aislop` with Node.js 24 (`scripts/aislop-check-bootstrap.mjs` fetches the checker scripts pinned by ref and SHA-256 in `scripts/aislop-check-pin.json`) |
 
 Other commands from the `Makefile`:
 
