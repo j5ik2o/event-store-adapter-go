@@ -32,10 +32,14 @@ def _parse_tag(tag):
 
 def validate_version(requested, sorted_tags):
     if not RELEASE_VERSION.fullmatch(requested):
-        raise ValueError(f"the requested version {requested!r} must be X.Y.Z (digits only, no v prefix, pre-release or build metadata)")
+        raise ValueError(
+            f"the requested version {requested!r} must be X.Y.Z (digits only, no v prefix, pre-release or build metadata)"
+        )
     tags = [line for line in sorted_tags.splitlines() if line]
     if not tags:
-        raise ValueError("no v* tag exists, so the requested version cannot be compared with the greatest release tag")
+        raise ValueError(
+            "no v* tag exists, so the requested version cannot be compared with the greatest release tag"
+        )
     if f"v{requested}" in tags:
         raise ValueError(f"the tag v{requested} already exists")
     release_tags = []
@@ -44,10 +48,14 @@ def validate_version(requested, sorted_tags):
         if version.prerelease is None and version.build is None:
             release_tags.append((version, tag))
     if not release_tags:
-        raise ValueError("no release v* tag exists, so the requested version cannot be compared with the greatest release tag")
+        raise ValueError(
+            "no release v* tag exists, so the requested version cannot be compared with the greatest release tag"
+        )
     latest_version, latest = max(release_tags)
     if semver.VersionInfo.parse(requested) <= latest_version:
-        raise ValueError(f"the requested version {requested} must be greater than the greatest release tag {latest}")
+        raise ValueError(
+            f"the requested version {requested} must be greater than the greatest release tag {latest}"
+        )
     return requested
 
 

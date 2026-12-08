@@ -21,7 +21,7 @@ jobs:
       - name: Verify user documents
         run: |
           echo "95c189b5e7c0f65967d366d6b0060e7f66d9cc5df7158a382f69750e40d1b37d  user-docs/template.json" | sha256sum -c -
-          echo "104386e9257a05cf8766e12e43e89fe5ff2328b9601c0a24e421c12e76df29dd  tools/user-docs/check.py" | sha256sum -c -
+          echo "09a0baf114cc79681f5590e781312a4d990b8832118099b8dbd3f8d0aeae0954  tools/user-docs/check.py" | sha256sum -c -
           python3 tools/user-docs/check.py
       - uses: actions/setup-go@v7
         with:
@@ -107,7 +107,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27'
-      - uses: j5ik2o/ci/actions/aislop-bootstrap-verify@aislop-check-v11
+      - uses: j5ik2o/ci/actions/aislop-bootstrap-verify@aislop-check-v12
       - name: Install dependencies
         run: npm ci
       - name: Check against accepted findings

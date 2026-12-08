@@ -2,7 +2,6 @@
 import re
 import sys
 
-
 SUBJECT = re.compile(r"^(?P<type>[a-z]+)(?:\([^\r\n]*\))?(?P<breaking>!)?:")
 BREAKING_CHANGE = re.compile(r"^BREAKING(?: CHANGE|-CHANGE):", re.MULTILINE)
 
