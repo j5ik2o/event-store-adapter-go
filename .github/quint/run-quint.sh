@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# release_path.qnt および dynamodb_occ.qnt の検査を流す。
+# release_path.qnt・dynamodb_occ.qnt および dynamodb_occ_mbt.qnt の検査を流す。
 # 使い方:
-#   bash .github/quint/run-quint.sh ci          CI 用：typecheck、quint test の全件（release_path_test / dynamodb_occ_test）、
+#   bash .github/quint/run-quint.sh ci          CI 用：typecheck（dynamodb_occ_mbt.qnt を含む）、quint test の全件（release_path_test / dynamodb_occ_test）、
 #                                               違反なしを期待するインスタンスと、違反を期待する負の変異インスタンスの
-#                                               quint run（500 サンプル）。ほかの言語のインスタンスの乱数の試行は full だけ
-#   bash .github/quint/run-quint.sh full [N]    全 instance を N サンプル（既定 3000）で流す。モデルを変えた PR で手元で流し、結果を PR に書く
+#                                               quint run（500 サンプル）。MBT の stepMbt 安全性検証と Go 再生は CI の quint-mbt ジョブが担う
+#   bash .github/quint/run-quint.sh full [N]    全 instance（OCC_MBT_POSITIVE の stepMbt を含む）を N サンプル（既定 3000）で流す。モデルを変えた PR で手元で流し、結果を PR に書く
 # 環境変数 QUINT：quint のコマンド（既定 quint）。CI は npx で版を固定して使う。
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -32,6 +32,7 @@ NEGATIVE_CI=(goManualTags:publishedOnlyFromReleasePR goNoProxyPrecheck:noDuplica
   goNoRerunConfirm:goReleaseRecoverable goExistsStops:goReleaseRecoverable goExistsStops:goUnconfirmedTagResumes)
 TESTS=(goPathsTest rsPathsTest javaPathsTest kotlinPathsTest scalaPathsTest javaR2aOnlyTest javaR2bPathsTest confirmBoundaryTest tagRecoveryTest legacyTimeoutTest targetRefusesRepublishTest targetAllowsRepublishBoundaryTest)
 OCC_POSITIVE=(dynamodbOcc dynamodbOccHighContention dynamodbOccVerify dynamodbOccContentionVerify dynamodbOccRetryVerify)
+OCC_MBT_POSITIVE=(dynamodbOccMbt dynamodbOccHighContentionMbt)
 OCC_NEGATIVE=(
   noHeadOccCheck:seqNrMonotonicAndContiguous
   noJournalNotExists:noDuplicateOrOverwrite
@@ -61,6 +62,7 @@ trap 'rm -f "$log"' EXIT
 "${Q[@]}" typecheck release_path_test.qnt
 "${Q[@]}" typecheck dynamodb_occ.qnt
 "${Q[@]}" typecheck dynamodb_occ_test.qnt
+"${Q[@]}" typecheck dynamodb_occ_mbt.qnt
 echo "typecheck: ok"
 for main in "${TESTS[@]}"; do
   echo "## quint test ${main}"
@@ -120,6 +122,18 @@ for main in "${OCC_POSITIVE[@]}"; do
     failed=1
   fi
 done
+if [[ "$mode" == full ]]; then
+  for main in "${OCC_MBT_POSITIVE[@]}"; do
+    echo "## dynamodb_occ_mbt:${main}  (expect: no violation of safety)"
+    if "${Q[@]}" run dynamodb_occ_mbt.qnt --main="$main" --step=stepMbt --invariant=safety --max-samples="$samples" \
+      --max-steps="$STEPS" --seed="$SEED" > "$log" 2>&1 && grep -qE '^\[ok\]' "$log"; then
+      grep -E '^\[ok\]' "$log"
+    else
+      tail -n 40 "$log"
+      failed=1
+    fi
+  done
+fi
 for item in "${OCC_NEGATIVE[@]}"; do
   main="${item%%:*}"
   invariant="${item#*:}"

@@ -35,8 +35,8 @@ Pre-migration versions (`LEGACY`, e.g. `v5.2.0` in kotlin and scala) are publish
 ## Running
 
 ```sh
-bash .github/quint/run-quint.sh ci          # what CI runs: typecheck, every quint test (release_path + dynamodb_occ), positive and negative instances with 500 samples
-bash .github/quint/run-quint.sh full 3000   # every instance (release_path + dynamodb_occ); run it locally when a model changes and put the result in the pull request
+bash .github/quint/run-quint.sh ci          # what CI runs: typecheck (including dynamodb_occ_mbt.qnt), every quint test (release_path + dynamodb_occ), positive and negative instances with 500 samples
+bash .github/quint/run-quint.sh full 3000   # every instance (release_path + dynamodb_occ + dynamodb_occ_mbt); run it locally when a model changes and put the result in the pull request
 ```
 
 The script uses `quint` from `PATH`, or the command in `QUINT` (CI uses `npx --yes @informalsystems/quint@0.32.0`). It runs one check at a time.
@@ -128,5 +128,6 @@ Unlike dynamic-range specs that fail Apalache's constant-bound requirement (`Exp
 
 ## Criterion 4: CI Integration
 
-- **Random simulation & path tests**: `.github/quint/run-quint.sh` executes `dynamodb_occ.qnt` and `dynamodb_occ_test.qnt` alongside `release_path.qnt` in both `ci` (500 samples, invoked by `.github/workflows/ci.yml`'s `release-model` job) and `full` (default 3000 samples).
+- **Random simulation & path tests**: `.github/quint/run-quint.sh` executes `dynamodb_occ.qnt`, `dynamodb_occ_test.qnt`, and `dynamodb_occ_mbt.qnt` (`typecheck` in `ci`; `OCC_MBT_POSITIVE` simulation with `--step=stepMbt` in `full`) alongside `release_path.qnt`.
 - **Apalache symbolic verification**: `quint-verify.json` registers `dynamodbOccVerify` (`max_steps: 5`, `timeout_sec: 300`), `dynamodbOccContentionVerify` (`max_steps: 4`, `timeout_sec: 300`), and `dynamodbOccRetryVerify` (`max_steps: 4`, `timeout_sec: 300`), executed by `.github/workflows/quint-verify.yml`.
+- **Model-Based Testing against Go `EventStore` (`dynamodb_occ_mbt.qnt` + `internal/quintmbt/`)**: `dynamodb_occ_mbt.qnt` imports `dynamodb_occ` with a qualified alias (`as occ`) and replaces the two-phase non-atomic reads with atomic `readLatestSnapshot` and `retryReadLatestSnapshot` actions (`dynamodbOccMbt` and `dynamodbOccHighContentionMbt`). The `quint-mbt` job in `.github/workflows/ci.yml` runs `go test -tags quint_mbt -race -count=1 -v ./internal/quintmbt/...` with `@informalsystems/quint@0.32.0`, replaying ITF traces (`quint run --mbt --out-itf`) against both `memory` and `sqlite` implementations, verifying post-step store state (`headSeq`, `snapSeq`, `snapBits`, `journal`) and error classification, and checking 3 automated negative controls (`swallow_occ`, `drop_snapshot`, `misclassify_w8`) at the `EventStore` boundary. Regular `go test ./...` runs pure ITF parser and error-mapping unit tests without requiring the `quint` CLI.

@@ -37,7 +37,8 @@ CI (`.github/workflows/ci.yml`) runs the following. Run the same commands locall
 | `lint` | `python3 tools/conformance/manifest.py verify`, the SHA-256 checks of the shared files listed above, `python3 tools/user-docs/check.py`, `make vet` (`go vet ./...`), `go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...` |
 | `test` | `make test` (`go test -race -v ./...`) |
 | `release-checks` | `pip install -r .github/requirements-release.txt`, `python3 -m unittest discover -s .github -p 'test_*.py' -v`, a check that `python3 .github/release-gate.py module-path` prints the same module path as `go mod edit -json` (with `GOTOOLCHAIN=local`), `go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7` and `actionlint` |
-| `release-model` | `bash .github/quint/run-quint.sh ci` with `@informalsystems/quint@0.32.0` (see [.github/quint/README.md](.github/quint/README.md)) |
+| `release-model` | `bash .github/quint/run-quint.sh ci` with `@informalsystems/quint@0.32.0`, including `dynamodb_occ_mbt.qnt` typecheck (see [.github/quint/README.md](.github/quint/README.md)) |
+| `quint-mbt` | `go vet -tags quint_mbt ./internal/quintmbt/...`, `staticcheck -tags quint_mbt ./internal/quintmbt/...`, and `go test -tags quint_mbt -race -count=1 -v ./internal/quintmbt/...` with `@informalsystems/quint@0.32.0` (replays Quint ITF traces against Memory and SQLite stores plus 3 negative controls) |
 | `conformance` | `go test -count=1 -v ./internal/conformance/...` with the environment variable `CONFORMANCE_REPORT` set to the path of the report file (the test is skipped when it is not set). It runs the Memory, DynamoDB, SQLite, Spanner and Bigtable storages; `internal/conformance/required.json` lists the cases each storage must pass, and a listed case that is not executed fails the job |
 | `aislop` | `npm ci`, `npm run check:aislop`, `npm run test:aislop` with Node.js 24 (`scripts/aislop-check-bootstrap.mjs` fetches the checker scripts pinned by ref and SHA-256 in `scripts/aislop-check-pin.json`) |
 
@@ -53,7 +54,7 @@ Other commands from the `Makefile`:
 
 ## Changes and releases
 
-- Open pull requests against `main`. The `CI Success` job requires `lint`, `test`, `release-checks`, `release-model`, `conformance`, and `aislop` to succeed.
+- Open pull requests against `main`. The `CI Success` job requires `lint`, `test`, `release-checks`, `release-model`, `quint-mbt`, `conformance`, and `aislop` to succeed.
 - `main` is protected, so a release goes through a version pull request. Start it with the `Release` workflow (`.github/workflows/release.yml`, `workflow_dispatch` on `main`). Its inputs are `level` (`auto`, `patch`, `minor`, or `major`), `version` (an exact `X.Y.Z`; when set, `level` is ignored), `rehearsal` (opens a draft pull request titled "rehearsal, do not merge"), and `confirm_tag` (an existing release tag `vX.Y.Z`; when set, skips `version-pr`, verifies the tag against the release gate without pushing a tag, and runs `confirm` and `github-release`). Do not edit `version` by hand.
   1. The `version-pr` job checks the next version (greater than `version`, than the greatest release tag, and than the greatest version the Go module proxy lists; its major matches the module path in `go.mod`) and opens a pull request from `release/vX.Y.Z` that changes only `version`.
   2. Merge that pull request (squash) when the release should go out. To cancel, close it and delete the branch.
