@@ -210,6 +210,50 @@ class GateTest(unittest.TestCase):
         self.assertEqual(gate.check_candidate(value), ('v6.0.0', 'new', 'github.com/j5ik2o/event-store-adapter-go/v6'))
 
 
+class ConfirmTagGateTest(unittest.TestCase):
+    def test_resolve_tag_accepts_existing_release_tag(self):
+        tags = {**TAGS, 'v5.2.0': SHA}
+        self.assertEqual(gate.resolve_tag('v5.2.0', tags), SHA)
+
+    def test_resolve_tag_refuses_bad_format_and_missing_tag(self):
+        tags = {**TAGS, 'v5.2.0': SHA}
+        for bad in ('', '5.2.0', 'v5.2', 'v5.2.0-rc.1', 'v05.2.0', 'v5.2.0+meta', 'v5.2.0 ', '-v5.2.0', 'v5.9.9'):
+            with self.subTest(tag=bad):
+                with self.assertRaises(gate.GateError):
+                    gate.resolve_tag(bad, tags)
+
+    def test_confirm_tag_accepts_existing_approved_tag_even_when_newer_versions_exist(self):
+        tags = {**TAGS, 'v5.2.0': SHA, 'v5.3.0': 'e' * 40}
+        value = candidate(tags=tags, proxy=PROXY + ('v5.2.0', 'v5.3.0'))
+        self.assertEqual(gate.check_confirm_tag(value, 'v5.2.0'), ('v5.2.0', 'exists', V5))
+
+    def test_confirm_tag_refuses_invalid_states(self):
+        tags = {**TAGS, 'v5.2.0': SHA}
+        cases = {
+            'bad tag format': (candidate(tags=tags), '5.2.0'),
+            'pre-release tag': (candidate(tags=tags), 'v5.2.0-rc.1'),
+            'no parent version': (candidate(parent=None, tags=tags), 'v5.2.0'),
+            'no current version': (candidate(current=None, tags=tags), 'v5.2.0'),
+            'pre-release version file': (candidate(current='5.2.0-rc.1\n', tags=tags), 'v5.2.0'),
+            'unchanged version': (candidate(parent='5.2.0\n', current='5.2.0\n', tags=tags), 'v5.2.0'),
+            'expected tag mismatch': (candidate(tags={**tags, 'v5.9.9': SHA}), 'v5.9.9'),
+            'not on main': (candidate(on_main=False, tags=tags), 'v5.2.0'),
+            'merge commit': (candidate(parents=2, tags=tags), 'v5.2.0'),
+            'extra changed files': (candidate(changed=('version', 'README.md'), tags=tags), 'v5.2.0'),
+            'no pull request': (candidate(pulls=[], tags=tags), 'v5.2.0'),
+            'fork pull request': (candidate(pulls=[pull(repo='someone/event-store-adapter-go')], tags=tags), 'v5.2.0'),
+            'wrong branch': (candidate(pulls=[pull(ref='feature/x')], tags=tags), 'v5.2.0'),
+            'whole diff extra file': (candidate(pulls=[pull(files=('version', 'go.mod'))], tags=tags), 'v5.2.0'),
+            'wrong module path': (candidate(go_mod=GO_MOD.replace(b'/v5', b'/v6'), tags=tags), 'v5.2.0'),
+            'tag missing on origin': (candidate(tags=TAGS), 'v5.2.0'),
+            'tag on another commit': (candidate(tags={**TAGS, 'v5.2.0': 'e' * 40}), 'v5.2.0'),
+        }
+        for label, (value, expected) in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(gate.GateError):
+                    gate.check_confirm_tag(value, expected)
+
+
 class CheckNextTest(unittest.TestCase):
     def test_accepted(self):
         self.assertEqual(gate.check_next('5.2.0', '5.1.0\n', GO_MOD, TAGS, PROXY), '5.2.0')
@@ -261,6 +305,30 @@ class CommandLineTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result = self.run_gate(*self.check_args(directory, tags=tags))
         self.assertEqual((result.returncode, result.stdout), (0, f'tag=v5.2.0\nstate=exists\nmodule={V5}\n'))
+
+    def test_resolve_tag_and_confirm_tag_cli(self):
+        tags = f'{"9" * 40}\trefs/tags/v5.2.0\n{SHA}\trefs/tags/v5.2.0^{{}}\n'
+        with tempfile.TemporaryDirectory() as directory:
+            remote_path = self.write(directory, 'remote-tags', tags)
+            resolved = self.run_gate('resolve-tag', '--remote-tags', remote_path, '--', 'v5.2.0')
+            self.assertEqual((resolved.returncode, resolved.stdout), (0, f'{SHA}\n'))
+            missing = self.run_gate('resolve-tag', '--remote-tags', remote_path, '--', 'v5.9.9')
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn('::error::', missing.stderr)
+            dash = self.run_gate('resolve-tag', '--remote-tags', remote_path, '--', '-v5.2.0')
+            self.assertEqual(dash.returncode, 1)
+            self.assertIn('::error::', dash.stderr)
+
+            args = self.check_args(directory, tags=tags)
+            args[args.index('tag')] = 'confirm-tag'
+            ok = self.run_gate(*args, '--expected-tag=v5.2.0')
+            self.assertEqual((ok.returncode, ok.stdout), (0, f'tag=v5.2.0\nstate=exists\nmodule={V5}\n'))
+            mismatch = self.run_gate(*args, '--expected-tag=v5.9.9')
+            self.assertEqual(mismatch.returncode, 1)
+            self.assertIn('::error::', mismatch.stderr)
+            no_expected = self.run_gate(*args)
+            self.assertEqual(no_expected.returncode, 1)
+            self.assertIn('::error::', no_expected.stderr)
 
     def test_check_fails_with_an_error(self):
         with tempfile.TemporaryDirectory() as directory:

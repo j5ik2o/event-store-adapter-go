@@ -155,6 +155,27 @@ class History:
         ref = pr_ref or f'release/v{version}'
         return sha, pull_record(sha, ref=ref, number=number, head_sha=head_sha)
 
+    def merge_commit(self, message, files):
+        base_sha = git(self.work, 'rev-parse', 'HEAD')
+        git(self.work, 'checkout', '-q', '-b', 'side-merge')
+        for rel, content in files.items():
+            target = self.work / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        git(self.work, 'add', '.')
+        git(self.work, 'commit', '-q', '-m', message)
+        side_sha = git(self.work, 'rev-parse', 'HEAD')
+        git(self.work, 'checkout', '-q', 'main')
+        git(self.work, 'reset', '-q', '--hard', base_sha)
+        git(self.work, 'merge', '-q', '--no-ff', '-m', f'Merge {message}', side_sha)
+        git(self.work, 'branch', '-q', '-D', 'side-merge')
+        git(self.work, 'push', '-q', 'origin', 'main')
+        return git(self.work, 'rev-parse', 'HEAD')
+
+    def push_tag(self, name, sha):
+        git(self.work, 'tag', '-f', '-a', name, sha, '-m', name)
+        git(self.work, 'push', '-q', 'origin', f'refs/tags/{name}')
+
     def remote_tags(self):
         out = git(self.origin, 'for-each-ref', '--format=%(refname:short) %(*objectname) %(objectname)', 'refs/tags')
         tags = {}
@@ -367,7 +388,7 @@ class ReleaseFixture:
         self.sha = sha
         return sha
 
-    def run_job(self, workflow, name, needs, sha, context_overrides=None, step_env=None,
+    def run_job(self, workflow, name, needs, sha, context_overrides=None, inputs=None, step_env=None,
                 step_timeout=Runner.DEFAULT_STEP_TIMEOUT):
         self.count += 1
         workspace = self.base / f'job-{self.count}-{name}'
@@ -408,14 +429,14 @@ class ReleaseFixture:
         }
         runner = Runner(
             workflow, workspace, temp, context, environment,
-            needs=needs, step_env=step_env, step_timeout=step_timeout,
+            inputs=inputs, needs=needs, step_env=step_env, step_timeout=step_timeout,
         )
         result = runner.run(name)
         result.temp = temp
         return result
 
-    def release(self, workflow=None, sha=None, context_overrides=None, step_env=None, start=None, needs=None,
-                step_timeout=Runner.DEFAULT_STEP_TIMEOUT):
+    def release(self, workflow=None, sha=None, context_overrides=None, inputs=None, step_env=None, start=None,
+                needs=None, step_timeout=Runner.DEFAULT_STEP_TIMEOUT):
         workflow = with_push_release_tag(RELEASE, 'true') if workflow is None else workflow
         sha = sha or self.sha
         results, needs = {}, dict(needs or {})
@@ -431,13 +452,14 @@ class ReleaseFixture:
         names = JOBS[JOBS.index(start):] if start else JOBS
         for name in names:
             deps = {dep: needs.get(dep, {'result': 'skipped', 'outputs': {}}) for dep in job_needs(workflow, name)}
-            if not job_condition(job_if(workflow, name), deps, context=context):
+            if not job_condition(job_if(workflow, name), deps, context=context, inputs=inputs):
                 results[name] = None
                 needs[name] = {'result': 'skipped', 'outputs': {}}
                 continue
             result = self.run_job(
                 workflow, name, deps, sha,
                 context_overrides=context_overrides,
+                inputs=inputs,
                 step_env=(step_env or {}).get(name),
                 step_timeout=step_timeout,
             )
@@ -475,7 +497,7 @@ class ReleaseWorkflowRunTest(unittest.TestCase):
 
         tag = results['tag']
         self.assertTrue(tag.succeeded, [s.stderr for s in tag.steps])
-        self.assertEqual(tag.outputs, {'tag': 'v5.2.0', 'state': 'new', 'module': MODULE})
+        self.assertEqual(tag.outputs, {'tag': 'v5.2.0', 'sha': sha, 'state': 'new', 'module': MODULE})
         self.assertEqual(tag.outcome('tag_summary'), 'skipped')
         self.assertEqual(tag.outcome('release_tag'), 'success')
         self.assertEqual(tag.outcome('state'), 'success')
@@ -639,7 +661,7 @@ class ReleaseWorkflowRunTest(unittest.TestCase):
         skipped = self.fixture.release(
             sha=sha,
             start='confirm',
-            needs={'tag': {'result': 'success', 'outputs': {'tag': 'v5.2.0', 'state': '', 'module': MODULE}}},
+            needs={'tag': {'result': 'success', 'outputs': {'tag': 'v5.2.0', 'sha': sha, 'state': '', 'module': MODULE}}},
         )
         self.assertIsNone(skipped['confirm'])
         self.assertIsNone(skipped['github-release'])
@@ -647,10 +669,18 @@ class ReleaseWorkflowRunTest(unittest.TestCase):
         missing_tag = self.fixture.release(
             sha=sha,
             start='confirm',
-            needs={'tag': {'result': 'success', 'outputs': {'tag': '', 'state': 'new', 'module': MODULE}}},
+            needs={'tag': {'result': 'success', 'outputs': {'tag': '', 'sha': sha, 'state': 'new', 'module': MODULE}}},
         )
         self.assertEqual(missing_tag['confirm'].outcome('confirm'), 'failure')
         self.assertIsNone(missing_tag['github-release'])
+        # sha 欠落: confirm が失敗し、github-release は動かない
+        missing_sha = self.fixture.release(
+            sha=sha,
+            start='confirm',
+            needs={'tag': {'result': 'success', 'outputs': {'tag': 'v5.2.0', 'sha': '', 'state': 'exists', 'module': MODULE}}},
+        )
+        self.assertEqual(missing_sha['confirm'].outcome('confirm'), 'failure')
+        self.assertIsNone(missing_sha['github-release'])
         self.assertEqual(self.fixture.gh_calls('release', 'create'), [])
 
     def test_draft_release_and_list_failure_stop_github_release(self):
@@ -750,9 +780,136 @@ class ReleaseWorkflowRunTest(unittest.TestCase):
             self.fixture.release(
                 sha=sha,
                 start='confirm',
-                needs={'tag': {'result': 'success', 'outputs': {'tag': 'v5.2.0', 'state': 'exists', 'module': MODULE}}},
+                needs={'tag': {'result': 'success', 'outputs': {'tag': 'v5.2.0', 'sha': sha, 'state': 'exists', 'module': MODULE}}},
                 step_timeout=0.5,
             )
+
+    def test_workflow_dispatch_confirm_tag_recovers_existing_tag_without_push(self):
+        old_sha = self.fixture.prepare_release('5.2.0', push_tag=True)
+        # 30日以上経って main が先に進み、より新しい版 v5.3.0 のリリースが済んでいる状態を模す
+        newer_head = self.fixture.history.commit_change('feat: later change on main', {'README.md': '# 5.3.0\n'})
+        self.fixture.history.push_tag('v5.3.0', newer_head)
+        self.fixture.releases.write_text('v5.1.0\nv5.3.0\n')
+
+        dispatch_ctx = {'event_name': 'workflow_dispatch', 'ref': 'refs/heads/main', 'repository': REPOSITORY, 'sha': newer_head}
+        dispatch_inputs = {'confirm_tag': 'v5.2.0'}
+        self.assertFalse(job_condition(job_if(RELEASE, 'version-pr'), {}, context=dispatch_ctx, inputs=dispatch_inputs))
+
+        results = self.fixture.release(
+            sha=newer_head,
+            context_overrides={'event_name': 'workflow_dispatch'},
+            inputs=dispatch_inputs,
+        )
+        tag = results['tag']
+        self.assertTrue(tag.succeeded, [s.stderr for s in tag.steps])
+        self.assertEqual(tag.outputs, {'tag': 'v5.2.0', 'sha': old_sha, 'state': 'exists', 'module': MODULE})
+        self.assertEqual(tag.outcome('release_tag'), 'skipped')
+        self.assertEqual(self.fixture.git_calls('push'), [])
+
+        self.assertTrue(results['confirm'].succeeded, [s.stdout + s.stderr for s in results['confirm'].steps])
+        self.assertTrue(results['github-release'].succeeded, [s.stderr for s in results['github-release'].steps])
+        [create] = self.fixture.gh_calls('release', 'create')
+        self.assertEqual(create[2], 'v5.2.0')
+        self.assertIn('--verify-tag', create)
+        self.assertIn('--latest=false', create)
+        self.assertEqual(self.fixture.latest_edits(), ['v5.3.0'])
+
+        # 2回目の実行も冪等（新規タグ push なし、gh release create の再呼び出しなし）
+        rerun = self.fixture.release(
+            sha=newer_head,
+            context_overrides={'event_name': 'workflow_dispatch'},
+            inputs=dispatch_inputs,
+        )
+        self.assertTrue(rerun['tag'].succeeded)
+        self.assertTrue(rerun['confirm'].succeeded)
+        self.assertTrue(rerun['github-release'].succeeded)
+        self.assertEqual(self.fixture.git_calls('push'), [])
+        self.assertEqual(len(self.fixture.gh_calls('release', 'create')), 1)
+
+    def test_workflow_dispatch_confirm_tag_refuses_missing_or_invalid_tag(self):
+        sha = self.fixture.prepare_release('5.2.0', push_tag=True)
+        for bad_tag in ('v5.9.9', '5.2.0', 'v5.2.0-rc.1', 'v5.2', '-v5.2.0'):
+            with self.subTest(confirm_tag=bad_tag):
+                results = self.fixture.release(
+                    sha=sha,
+                    context_overrides={'event_name': 'workflow_dispatch'},
+                    inputs={'confirm_tag': bad_tag},
+                )
+                self.assertEqual(results['tag'].outcome('trigger'), 'failure')
+                self.assertIsNone(results['confirm'])
+                self.assertIsNone(results['github-release'])
+                self.assertEqual(self.fixture.git_calls('push'), [])
+                self.assertEqual(self.fixture.gh_calls('release', 'create'), [])
+
+    def test_workflow_dispatch_confirm_tag_refuses_unapproved_commit(self):
+        cases = {
+            'non-version commit': lambda f: f.history.push_tag(
+                'v5.2.0', f.history.commit_change('feat: not a version pr', {'README.md': '# plain\n'})
+            ),
+            'extra changed files': lambda f: f.prepare_release(
+                '5.2.0', extra_files={'README.md': '# extra\n'}, push_tag=True
+            ),
+            'merge commit with two parents': lambda f: f.history.push_tag(
+                'v5.2.0', f.history.merge_commit('version up to v5.2.0', {'version': '5.2.0\n'})
+            ),
+            'mismatched tag name on approved commit': lambda f: f.history.push_tag(
+                'v5.9.9', f.prepare_release('5.2.0', push_tag=True)
+            ),
+        }
+        for label, setup in cases.items():
+            with self.subTest(label):
+                fixture = ReleaseFixture()
+                self.addCleanup(fixture.close)
+                setup(fixture)
+                head = git(fixture.history.work, 'rev-parse', 'HEAD')
+                target_tag = 'v5.9.9' if 'mismatched' in label else 'v5.2.0'
+                results = fixture.release(
+                    sha=head,
+                    context_overrides={'event_name': 'workflow_dispatch'},
+                    inputs={'confirm_tag': target_tag},
+                )
+                self.assertEqual(results['tag'].outcome('trigger'), 'failure')
+                self.assertIsNone(results['confirm'])
+                self.assertIsNone(results['github-release'])
+                self.assertEqual(fixture.git_calls('push'), [])
+                self.assertEqual(fixture.gh_calls('release', 'create'), [])
+
+    def test_workflow_dispatch_confirm_tag_skips_on_non_main_or_fork(self):
+        sha = self.fixture.prepare_release('5.2.0', push_tag=True)
+        for overrides in (
+            {'event_name': 'workflow_dispatch', 'ref': 'refs/heads/feature'},
+            {'event_name': 'workflow_dispatch', 'repository': 'someone/event-store-adapter-go'},
+        ):
+            with self.subTest(**overrides):
+                ctx = {'ref': 'refs/heads/main', 'repository': REPOSITORY, **overrides}
+                self.assertFalse(
+                    job_condition(job_if(RELEASE, 'version-pr'), {}, context=ctx, inputs={'confirm_tag': 'v5.2.0'})
+                )
+                results = self.fixture.release(
+                    sha=sha,
+                    context_overrides=overrides,
+                    inputs={'confirm_tag': 'v5.2.0'},
+                )
+                self.assertEqual([results[name] for name in JOBS], [None, None, None])
+                self.assertEqual(self.fixture.git_calls('push'), [])
+                self.assertEqual(self.fixture.gh_calls('release', 'create'), [])
+
+    def test_workflow_dispatch_confirm_tag_stops_github_release_when_confirm_fails(self):
+        sha = self.fixture.prepare_release('5.2.0', push_tag=True)
+        self.fixture.proxy.info_overrides['v5.2.0'] = (
+            200,
+            json.dumps({'Version': 'v5.2.0', 'Origin': {'Hash': 'b' * 40}}).encode('utf-8'),
+        )
+        results = self.fixture.release(
+            sha=sha,
+            context_overrides={'event_name': 'workflow_dispatch'},
+            inputs={'confirm_tag': 'v5.2.0'},
+        )
+        self.assertTrue(results['tag'].succeeded)
+        self.assertEqual(results['confirm'].outcome('confirm'), 'failure')
+        self.assertIsNone(results['github-release'])
+        self.assertEqual(self.fixture.git_calls('push'), [])
+        self.assertEqual(self.fixture.gh_calls('release', 'create'), [])
 
 
 if __name__ == '__main__':
